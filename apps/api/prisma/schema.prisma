@@ -1,0 +1,536 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  USER
+}
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum RegistrationMode {
+  OPEN
+  INVITE_ONLY
+  CLOSED
+}
+
+enum ModelConfigStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum ModelPurpose {
+  TEXT
+  IMAGE
+}
+
+enum ModelUsageType {
+  TEXT
+  INTENT
+  GENERATION
+  EVALUATION
+  MEMORY
+  IMAGE
+}
+
+enum CharacterStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum CharacterType {
+  ORIGINAL
+  NON_ORIGINAL
+}
+
+enum ConversationStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum MessageStatus {
+  PENDING
+  STREAMING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum GenerationStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum AgentStage {
+  INTENT
+  GENERATION
+  EVALUATION
+  MEMORY
+}
+
+enum MemoryType {
+  FACT
+  RELATIONSHIP
+  EVENT
+  PREFERENCE
+}
+
+enum MemoryStatus {
+  ACTIVE
+  SUPERSEDED
+  DELETED
+}
+
+enum EvaluationRunStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum StoryStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum StoryTurnRole {
+  USER
+  NARRATOR
+}
+
+model User {
+  id                  String               @id @default(cuid())
+  username            String
+  usernameNormalized  String               @unique
+  displayName         String?
+  passwordHash        String
+  role                UserRole             @default(USER)
+  status              UserStatus           @default(ACTIVE)
+  lastLoginAt         DateTime?
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  refreshTokens       RefreshToken[]
+  modelConfigs        ModelConfig[]
+  modelUsageRecords   ModelUsageRecord[]
+  characters          Character[]
+  characterDrafts     CharacterDraft[]
+  conversations       Conversation[]
+  generationRuns      GenerationRun[]
+  memories            AgentMemory[]
+  evaluationCases     EvaluationCase[]
+  evaluationRuns      EvaluationRun[]
+  stories             Story[]
+  storyGenerationRuns StoryGenerationRun[]
+  storyImages         StoryImage[]
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  userId    String
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
+model InstanceSetting {
+  id                       String           @id @default("default")
+  initialized              Boolean          @default(false)
+  registrationMode         RegistrationMode @default(OPEN)
+  maxUsers                 Int              @default(20)
+  maxConcurrentGenerations Int              @default(2)
+  dailyTokenLimit          Int              @default(200000)
+  evaluationEnabled        Boolean          @default(true)
+  createdAt                DateTime         @default(now())
+  updatedAt                DateTime         @updatedAt
+}
+
+model ModelConfig {
+  id                  String               @id @default(cuid())
+  ownerId             String
+  name                String
+  baseUrl             String
+  modelName           String
+  encryptedApiKey     String
+  apiKeyIv            String
+  apiKeyTag           String
+  apiKeyHint          String
+  status              ModelConfigStatus    @default(ACTIVE)
+  purpose             ModelPurpose         @default(TEXT)
+  capabilities        Json                 @default("{}")
+  timeoutMs           Int                  @default(60000)
+  lastVerifiedAt      DateTime?
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  owner               User                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  usageRecords        ModelUsageRecord[]
+  conversations       Conversation[]
+  generationRuns      GenerationRun[]
+  evaluationRuns      EvaluationRun[]
+  stories             Story[]
+  storyGenerationRuns StoryGenerationRun[]
+  storyImages         StoryImage[]
+
+  @@unique([ownerId, name])
+  @@index([ownerId, status])
+}
+
+model ModelUsageRecord {
+  id            String         @id @default(cuid())
+  userId        String
+  modelConfigId String
+  usageType     ModelUsageType
+  inputTokens   Int            @default(0)
+  outputTokens  Int            @default(0)
+  latencyMs     Int
+  success       Boolean
+  errorCode     String?
+  createdAt     DateTime       @default(now())
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  modelConfig   ModelConfig    @relation(fields: [modelConfigId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([modelConfigId, createdAt])
+}
+
+model Character {
+  id                       String                    @id @default(cuid())
+  ownerId                  String
+  name                     String
+  summary                  String?
+  type                     CharacterType             @default(ORIGINAL)
+  sourceProfile            Json?
+  status                   CharacterStatus           @default(ACTIVE)
+  currentVersion           Int                       @default(1)
+  createdAt                DateTime                  @default(now())
+  updatedAt                DateTime                  @updatedAt
+  owner                    User                      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  versions                 CharacterVersion[]
+  conversations            Conversation[]
+  memories                 AgentMemory[]
+  evaluationCases          EvaluationCase[]
+  stories                  Story[]
+  characterReferenceImages CharacterReferenceImage[]
+
+  @@index([ownerId, status])
+  @@index([ownerId, type])
+}
+
+model CharacterVersion {
+  id             String          @id @default(cuid())
+  characterId    String
+  version        Int
+  profile        Json
+  manifest       Json
+  changeNote     String?
+  createdAt      DateTime        @default(now())
+  character      Character       @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  conversations  Conversation[]
+  generationRuns GenerationRun[]
+  stories        Story[]
+
+  @@unique([characterId, version])
+}
+
+model CharacterDraft {
+  id        String   @id @default(cuid())
+  ownerId   String
+  name      String?
+  payload   Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, updatedAt])
+}
+
+model Conversation {
+  id                  String             @id @default(cuid())
+  ownerId             String
+  characterId         String
+  characterVersionId  String
+  modelConfigId       String
+  title               String
+  status              ConversationStatus @default(ACTIVE)
+  summary             String?
+  summaryMessageCount Int                @default(0)
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+  owner               User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  character           Character          @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  characterVersion    CharacterVersion   @relation(fields: [characterVersionId], references: [id], onDelete: Restrict)
+  modelConfig         ModelConfig        @relation(fields: [modelConfigId], references: [id], onDelete: Restrict)
+  messages            Message[]
+  generationRuns      GenerationRun[]
+  memories            AgentMemory[]
+
+  @@index([ownerId, status, updatedAt])
+  @@index([characterId, updatedAt])
+}
+
+model Message {
+  id              String        @id @default(cuid())
+  conversationId  String
+  role            MessageRole
+  content         String        @db.Text
+  status          MessageStatus @default(PENDING)
+  clientRequestId String?
+  metadata        Json          @default("{}")
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  conversation    Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, clientRequestId])
+  @@index([conversationId, createdAt])
+}
+
+model GenerationRun {
+  id                 String           @id @default(cuid())
+  userId             String
+  conversationId     String
+  modelConfigId      String
+  characterVersionId String
+  inputMessageId     String
+  outputMessageId    String
+  status             GenerationStatus @default(RUNNING)
+  contextSnapshot    Json
+  promptVersion      String           @default("p4-v1")
+  inputTokens        Int              @default(0)
+  outputTokens       Int              @default(0)
+  latencyMs          Int              @default(0)
+  errorCode          String?
+  startedAt          DateTime         @default(now())
+  completedAt        DateTime?
+  user               User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation       Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  modelConfig        ModelConfig      @relation(fields: [modelConfigId], references: [id], onDelete: Restrict)
+  characterVersion   CharacterVersion @relation(fields: [characterVersionId], references: [id], onDelete: Restrict)
+  traces             AgentTrace[]
+
+  @@index([userId, startedAt])
+  @@index([conversationId, startedAt])
+}
+
+model AgentTrace {
+  id              String        @id @default(cuid())
+  generationRunId String
+  stage           AgentStage
+  inputSnapshot   Json
+  outputSnapshot  Json?
+  success         Boolean
+  latencyMs       Int
+  inputTokens     Int           @default(0)
+  outputTokens    Int           @default(0)
+  errorCode       String?
+  createdAt       DateTime      @default(now())
+  generationRun   GenerationRun @relation(fields: [generationRunId], references: [id], onDelete: Cascade)
+
+  @@index([generationRunId, stage])
+}
+
+model Story {
+  id                 String               @id @default(cuid())
+  ownerId            String
+  characterId        String
+  characterVersionId String
+  modelConfigId      String
+  title              String
+  premise            String               @db.Text
+  worldSetting       String?              @db.Text
+  style              String?
+  summary            String?              @db.Text
+  summaryTurnCount   Int                  @default(0)
+  status             StoryStatus          @default(ACTIVE)
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+  owner              User                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  character          Character            @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  characterVersion   CharacterVersion     @relation(fields: [characterVersionId], references: [id], onDelete: Restrict)
+  modelConfig        ModelConfig          @relation(fields: [modelConfigId], references: [id], onDelete: Restrict)
+  turns              StoryTurn[]
+  loreEntries        StoryLoreEntry[]
+  generationRuns     StoryGenerationRun[]
+  images             StoryImage[]
+
+  @@index([ownerId, status, updatedAt])
+  @@index([characterId, updatedAt])
+}
+
+model StoryTurn {
+  id        String        @id @default(cuid())
+  storyId   String
+  role      StoryTurnRole
+  content   String        @db.Text
+  metadata  Json          @default("{}")
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+  story     Story         @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  images    StoryImage[]
+
+  @@index([storyId, createdAt])
+}
+
+model StoryLoreEntry {
+  id        String   @id @default(cuid())
+  storyId   String
+  name      String
+  content   String   @db.Text
+  keywords  String[] @default([])
+  enabled   Boolean  @default(true)
+  priority  Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  story     Story    @relation(fields: [storyId], references: [id], onDelete: Cascade)
+
+  @@index([storyId, enabled, priority])
+}
+
+model StoryGenerationRun {
+  id              String           @id @default(cuid())
+  storyId         String
+  ownerId         String
+  modelConfigId   String
+  clientRequestId String?
+  inputTurnId     String?
+  outputTurnId    String?
+  instruction     String           @db.Text
+  status          GenerationStatus @default(RUNNING)
+  contextSnapshot Json             @default("{}")
+  plan            Json             @default("{}")
+  evaluation      Json             @default("{}")
+  inputTokens     Int              @default(0)
+  outputTokens    Int              @default(0)
+  latencyMs       Int              @default(0)
+  errorCode       String?
+  startedAt       DateTime         @default(now())
+  completedAt     DateTime?
+  story           Story            @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  owner           User             @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  modelConfig     ModelConfig      @relation(fields: [modelConfigId], references: [id], onDelete: Restrict)
+
+  @@unique([storyId, clientRequestId])
+  @@index([storyId, startedAt])
+  @@index([ownerId, startedAt])
+}
+
+model CharacterReferenceImage {
+  id            String    @id @default(cuid())
+  characterId   String
+  imageUrl      String    @db.Text
+  sourcePageUrl String    @db.Text
+  sourceTitle   String?
+  sourceDomain  String
+  official      Boolean   @default(true)
+  mimeType      String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  character     Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, imageUrl])
+  @@index([characterId, official, updatedAt])
+}
+
+model StoryImage {
+  id                 String      @id @default(cuid())
+  ownerId            String
+  storyId            String
+  turnId             String?
+  modelConfigId      String
+  prompt             String      @db.Text
+  constraints        String      @db.Text
+  fileName           String
+  mimeType           String
+  size               String
+  referenceImageUrl  String?     @db.Text
+  referenceSourceUrl String?     @db.Text
+  metadata           Json        @default("{}")
+  createdAt          DateTime    @default(now())
+  owner              User        @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  story              Story       @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  turn               StoryTurn?  @relation(fields: [turnId], references: [id], onDelete: SetNull)
+  modelConfig        ModelConfig @relation(fields: [modelConfigId], references: [id], onDelete: Restrict)
+
+  @@index([ownerId, createdAt])
+  @@index([storyId, createdAt])
+}
+
+model AgentMemory {
+  id              String        @id @default(cuid())
+  ownerId         String
+  characterId     String
+  conversationId  String?
+  type            MemoryType
+  content         String        @db.Text
+  keywords        String[]      @default([])
+  sourceMessageId String?
+  confidence      Float         @default(0.7)
+  status          MemoryStatus  @default(ACTIVE)
+  pinned          Boolean       @default(false)
+  lastUsedAt      DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  owner           User          @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  character       Character     @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  conversation    Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([ownerId, characterId, status])
+  @@index([conversationId, status])
+}
+
+model EvaluationCase {
+  id           String          @id @default(cuid())
+  ownerId      String
+  characterId  String
+  name         String
+  input        String          @db.Text
+  expectations Json
+  active       Boolean         @default(true)
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  owner        User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  character    Character       @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  runs         EvaluationRun[]
+
+  @@index([ownerId, characterId, active])
+}
+
+model EvaluationRun {
+  id            String              @id @default(cuid())
+  ownerId       String
+  caseId        String
+  modelConfigId String
+  status        EvaluationRunStatus @default(RUNNING)
+  response      String?             @db.Text
+  scores        Json                @default("{}")
+  latencyMs     Int                 @default(0)
+  inputTokens   Int                 @default(0)
+  outputTokens  Int                 @default(0)
+  errorCode     String?
+  createdAt     DateTime            @default(now())
+  completedAt   DateTime?
+  owner         User                @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  case          EvaluationCase      @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  modelConfig   ModelConfig         @relation(fields: [modelConfigId], references: [id], onDelete: Restrict)
+
+  @@index([ownerId, createdAt])
+  @@index([caseId, createdAt])
+}

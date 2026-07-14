@@ -1,0 +1,181 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
+import type { Response } from 'express';
+import { AuthGuard } from '../auth/auth.guard';
+import type { AuthenticatedUser } from '../auth/auth.types';
+import { CurrentUser } from '../common/current-user';
+import { StoriesService, type StoryStreamEvent } from './stories.service';
+import { StoryImagesService } from './story-images.service';
+
+@Controller('stories')
+@UseGuards(AuthGuard)
+export class StoriesController {
+  constructor(
+    private readonly stories: StoriesService,
+    private readonly images: StoryImagesService,
+  ) {}
+
+  @Get()
+  list(@CurrentUser() user: AuthenticatedUser) {
+    return this.stories.list(user.id);
+  }
+
+  @Post()
+  create(@CurrentUser() user: AuthenticatedUser, @Body() body: unknown) {
+    return this.stories.create(user.id, body);
+  }
+
+  @Get(':id')
+  get(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.stories.get(user.id, id);
+  }
+
+  @Patch(':id')
+  update(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.update(user.id, id, body);
+  }
+
+  @Delete(':id')
+  async remove(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ) {
+    await this.stories.remove(user.id, id);
+    return { deleted: true };
+  }
+
+  @Post(':id/images')
+  createImage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.images.create(user.id, id, body);
+  }
+
+  @Get(':id/images/:imageId/content')
+  async imageContent(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('imageId') imageId: string,
+    @Res() response: Response,
+  ) {
+    const image = await this.images.content(user.id, id, imageId);
+    response.type(image.mimeType).send(Buffer.from(image.bytes));
+  }
+
+  @Delete(':id/images/:imageId')
+  async removeImage(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('imageId') imageId: string,
+  ) {
+    await this.images.remove(user.id, id, imageId);
+    return { deleted: true };
+  }
+  @Post(':id/lore')
+  createLore(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.createLore(user.id, id, body);
+  }
+
+  @Patch(':id/lore/:entryId')
+  updateLore(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('entryId') entryId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.updateLore(user.id, id, entryId, body);
+  }
+
+  @Delete(':id/lore/:entryId')
+  async removeLore(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('entryId') entryId: string,
+  ) {
+    await this.stories.removeLore(user.id, id, entryId);
+    return { deleted: true };
+  }
+
+  @Patch(':id/turns/:turnId')
+  updateTurn(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('turnId') turnId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.updateTurn(user.id, id, turnId, body);
+  }
+
+  @Delete(':id/turns/:turnId')
+  async removeTurn(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('turnId') turnId: string,
+  ) {
+    await this.stories.removeTurn(user.id, id, turnId);
+    return { deleted: true };
+  }
+
+  @Post(':id/turns/:turnId/rollback')
+  rollback(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('turnId') turnId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.rollback(user.id, id, turnId, body);
+  }
+
+  @Post(':id/cancel')
+  cancel(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.stories.cancel(user.id, id);
+  }
+
+  @Post(':id/generate')
+  async generate(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Res() response: Response,
+  ) {
+    response.status(200);
+    response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    response.setHeader('Cache-Control', 'no-cache, no-transform');
+    response.setHeader('Connection', 'keep-alive');
+    response.flushHeaders();
+    const send = (event: StoryStreamEvent) => {
+      response.write(`event: ${event.type}\n`);
+      response.write(`data: ${JSON.stringify(event.data)}\n\n`);
+    };
+    try {
+      await this.stories.generate(user.id, id, body, send);
+    } catch (error) {
+      const payload =
+        error && typeof error === 'object' && 'getResponse' in error
+          ? (error as { getResponse(): unknown }).getResponse()
+          : { code: 'STORY_GENERATION_FAILED', message: '故事生成失败。' };
+      send({ type: 'error', data: payload });
+    } finally {
+      response.end();
+    }
+  }
+}
