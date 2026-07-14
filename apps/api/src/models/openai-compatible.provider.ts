@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { DomainError } from '../common/domain-error';
+import { providerError } from './provider-errors';
 
 export interface ProviderConfig {
   baseUrl: string;
@@ -30,7 +31,7 @@ type OpenAiContent =
 interface OpenAiResponse {
   choices?: Array<{ message?: { content?: OpenAiContent }; text?: string }>;
   usage?: { prompt_tokens?: number; completion_tokens?: number };
-  error?: { message?: string };
+  error?: { code?: string; message?: string };
 }
 
 interface DashScopeResponse {
@@ -83,7 +84,12 @@ export class OpenAiCompatibleProvider {
       });
       const body = (await response.json().catch(() => ({}))) as OpenAiResponse;
       if (!response.ok)
-        this.throwResponse(response.status, body.error?.message);
+        this.throwResponse(
+          response.status,
+          body.error?.code,
+          body.error?.message,
+          'TEXT',
+        );
       const content = this.extractContent(body);
       if (!content && !options.allowEmpty) {
         throw new DomainError(
@@ -146,7 +152,12 @@ export class OpenAiCompatibleProvider {
       });
       const body = (await response.json().catch(() => ({}))) as OpenAiResponse;
       if (!response.ok)
-        this.throwResponse(response.status, body.error?.message);
+        this.throwResponse(
+          response.status,
+          body.error?.code,
+          body.error?.message,
+          'VISION',
+        );
       const content = this.extractContent(body);
       if (!content) {
         throw new DomainError(
@@ -197,7 +208,8 @@ export class OpenAiCompatibleProvider {
       const body = (await response
         .json()
         .catch(() => ({}))) as DashScopeResponse;
-      if (!response.ok) this.throwResponse(response.status, body.message);
+      if (!response.ok)
+        this.throwResponse(response.status, body.code, body.message, 'VISION');
       const content = this.extractContent({
         choices: body.output?.choices,
       });
@@ -281,7 +293,12 @@ export class OpenAiCompatibleProvider {
         const body = (await response
           .json()
           .catch(() => ({}))) as OpenAiResponse;
-        this.throwResponse(response.status, body.error?.message);
+        this.throwResponse(
+          response.status,
+          body.error?.code,
+          body.error?.message,
+          'TEXT',
+        );
       }
       if (!response.body)
         throw new DomainError(
@@ -367,20 +384,18 @@ export class OpenAiCompatibleProvider {
     };
   }
 
-  private throwResponse(status: number, providerMessage?: string): never {
-    const code =
-      status === 401 || status === 403
-        ? 'INVALID_API_KEY'
-        : status === 429
-          ? 'MODEL_RATE_LIMITED'
-          : 'MODEL_UNAVAILABLE';
-    throw new DomainError(
-      code,
-      providerMessage
-        ? `模型调用失败：${providerMessage}`
-        : `模型调用失败（HTTP ${status}）。`,
-      status === 429 ? 429 : 400,
-    );
+  private throwResponse(
+    status: number,
+    providerCode?: string,
+    providerMessage?: string,
+    operation: 'TEXT' | 'VISION' = 'TEXT',
+  ): never {
+    throw providerError({
+      operation,
+      status,
+      providerCode,
+      providerMessage,
+    });
   }
 
   private rethrow(error: unknown): never {

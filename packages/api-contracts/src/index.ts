@@ -127,13 +127,56 @@ export const chatMessageSchema = z.object({
   clientRequestId: z.string().uuid(),
 });
 
-export const storyCreateSchema = z.object({
+export const storyParticipantRoleSchema = z.enum([
+  "PRIMARY",
+  "SUPPORTING",
+  "NARRATOR",
+]);
+export const storyParticipantStatusSchema = z.enum([
+  "ACTIVE",
+  "PAUSED",
+  "LEFT",
+]);
+export const storyParticipantInputSchema = z.object({
   characterId: z.string().cuid(),
-  modelConfigId: z.string().cuid(),
-  title: z.string().trim().min(1).max(120).optional(),
-  premise: z.string().trim().min(1).max(5000),
-  worldSetting: z.string().trim().max(5000).optional(),
-  style: z.string().trim().max(500).optional(),
+  modelConfigId: z.string().cuid().optional(),
+  role: storyParticipantRoleSchema.default("SUPPORTING"),
+  displayOrder: z.number().int().min(0).max(100).default(0),
+  knowledgePolicy: z.record(z.string(), z.unknown()).default({}),
+});
+export const storyCreateSchema = z
+  .object({
+    characterId: z.string().cuid().optional(),
+    participants: z.array(storyParticipantInputSchema).min(1).max(8).optional(),
+    modelConfigId: z.string().cuid(),
+    title: z.string().trim().min(1).max(120).optional(),
+    premise: z.string().trim().min(1).max(5000),
+    worldSetting: z.string().trim().max(5000).optional(),
+    style: z.string().trim().max(500).optional(),
+  })
+  .superRefine((value, context) => {
+    if (!value.characterId && !value.participants?.length) {
+      context.addIssue({
+        code: "custom",
+        path: ["participants"],
+        message: "请至少选择一个故事角色。",
+      });
+    }
+    const ids = value.participants?.map((item) => item.characterId) ?? [];
+    if (new Set(ids).size !== ids.length) {
+      context.addIssue({
+        code: "custom",
+        path: ["participants"],
+        message: "同一角色不能重复加入故事。",
+      });
+    }
+  });
+export const storyParticipantUpdateSchema = z.object({
+  modelConfigId: z.string().cuid().nullable().optional(),
+  role: storyParticipantRoleSchema.optional(),
+  status: storyParticipantStatusSchema.optional(),
+  displayOrder: z.number().int().min(0).max(100).optional(),
+  knowledgePolicy: z.record(z.string(), z.unknown()).optional(),
 });
 export const storyUpdateSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
@@ -147,6 +190,8 @@ export const storyGenerateSchema = z
     instruction: z.string().trim().max(12000).optional(),
     regenerate: z.boolean().default(false),
     clientRequestId: z.string().uuid().optional(),
+    mode: z.enum(["AUTO", "MANUAL"]).default("AUTO"),
+    requestedParticipantIds: z.array(z.string().cuid()).max(8).default([]),
   })
   .superRefine((value, context) => {
     if (!value.regenerate && !value.instruction) {
@@ -184,6 +229,33 @@ export const storyRollbackSchema = z.object({
   inclusive: z.boolean().default(false),
 });
 
+export const storyFactScopeSchema = z.enum(["GLOBAL", "PARTICIPANT", "SCENE"]);
+export const storyFactStatusSchema = z.enum([
+  "ACTIVE",
+  "SUPERSEDED",
+  "INVALIDATED",
+]);
+export const storyFactCreateSchema = z.object({
+  participantId: z.string().cuid().optional(),
+  scope: storyFactScopeSchema.default("GLOBAL"),
+  subject: z.string().trim().min(1).max(160),
+  predicate: z.string().trim().min(1).max(160),
+  content: z.string().trim().min(1).max(5000),
+  attributes: z.record(z.string(), z.unknown()).default({}),
+});
+export const storyFactUpdateSchema = z.object({
+  participantId: z.string().cuid().nullable().optional(),
+  scope: storyFactScopeSchema.optional(),
+  subject: z.string().trim().min(1).max(160).optional(),
+  predicate: z.string().trim().min(1).max(160).optional(),
+  content: z.string().trim().min(1).max(5000).optional(),
+  attributes: z.record(z.string(), z.unknown()).optional(),
+  status: storyFactStatusSchema.optional(),
+});
+export const participantKnowledgeUpdateSchema = z.object({
+  state: z.enum(["KNOWN", "SUSPECTED", "FALSE_BELIEF"]),
+  confidence: z.number().min(0).max(1).default(1),
+});
 export const memoryTypeSchema = z.enum([
   "FACT",
   "RELATIONSHIP",

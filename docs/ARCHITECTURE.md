@@ -18,6 +18,9 @@ The system is a TypeScript modular monolith with an independent asynchronous wor
 - P4: persistent conversations, SSE streaming, three model Agent Skills, traces and usage
 - P5: layered context, summaries, long-term memory retrieval and independent worker
 - P6: mixed deterministic/model evaluation, governance, backup and full Docker deployment
+- P7: reliable long stories, lorebook priority, story images, and image-to-text
+- P8: bounded multi-character story orchestration with persisted Agent steps
+- P9: source-traceable story facts, character knowledge boundaries, relationships, and invalidation
 
 ## Dependency direction
 
@@ -26,5 +29,13 @@ web -> HTTP/SSE -> api -> PostgreSQL
                          -> Redis -> worker -> PostgreSQL
                          -> user configured model API
 ```
+
+For multi-character stories the API executes a bounded pipeline:
+
+```text
+director -> selected character proposals (max 4) -> continuity gate -> narrator -> evaluation -> fact projection
+```
+
+Every stage stores its Skill/version, sanitized input/output, timing, token usage, status, and participant association. Structured JSON is used instead of exposing chain-of-thought.
 
 The API owns authorization and orchestration. The worker never serves user requests and only consumes validated queue payloads. PostgreSQL remains authoritative; Redis may be cleared without losing accounts, characters, conversations, or accepted memories.

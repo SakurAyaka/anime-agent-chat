@@ -6,6 +6,7 @@ import { StoriesService } from './stories.service';
 import { StoryImagesService } from './story-images.service';
 import { StoryImageStorageService } from './story-image-storage.service';
 import { CharacterImageResearchService } from '../characters/character-image-research.service';
+import { CharacterResearchService } from '../characters/character-research.service';
 
 @Module({
   imports: [AuthModule, ModelsModule],
@@ -15,6 +16,7 @@ import { CharacterImageResearchService } from '../characters/character-image-res
     StoryImagesService,
     StoryImageStorageService,
     CharacterImageResearchService,
+    CharacterResearchService,
   ],
 })
 export class StoriesModule {}

@@ -91,7 +91,7 @@ export class MemoriesService {
     await this.owned(ownerId, id);
     await this.prisma.agentMemory.update({
       where: { id },
-      data: { status: 'DELETED' },
+      data: { status: 'DELETED', invalidatedAt: new Date() },
     });
   }
 
@@ -99,7 +99,7 @@ export class MemoriesService {
     await this.existing(id);
     await this.prisma.agentMemory.update({
       where: { id },
-      data: { status: 'DELETED' },
+      data: { status: 'DELETED', invalidatedAt: new Date() },
     });
   }
 
@@ -110,7 +110,7 @@ export class MemoriesService {
     limit = 8,
   ) {
     const candidates = await this.prisma.agentMemory.findMany({
-      where: { ownerId, characterId, status: 'ACTIVE' },
+      where: { ownerId, characterId, status: 'ACTIVE', invalidatedAt: null },
       orderBy: [{ pinned: 'desc' }, { updatedAt: 'desc' }],
       take: 100,
     });
@@ -199,7 +199,7 @@ export class MemoriesService {
 
   private async owned(ownerId: string, id: string) {
     const memory = await this.prisma.agentMemory.findFirst({
-      where: { id, ownerId, status: 'ACTIVE' },
+      where: { id, ownerId, status: 'ACTIVE', invalidatedAt: null },
     });
     if (!memory) throw this.notFound();
     return memory;
@@ -207,7 +207,7 @@ export class MemoriesService {
 
   private async existing(id: string) {
     const memory = await this.prisma.agentMemory.findFirst({
-      where: { id, status: 'ACTIVE' },
+      where: { id, status: 'ACTIVE', invalidatedAt: null },
     });
     if (!memory) throw this.notFound();
     return memory;

@@ -32,6 +32,7 @@ apps/api/data/
 backups/
 *.dump
 *.sql
+!apps/api/prisma/migrations/**/migration.sql
 *.sqlite
 *.sqlite3
 *.db

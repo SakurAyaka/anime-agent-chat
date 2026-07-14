@@ -64,13 +64,16 @@ story-image-prompt@1.0.0 deterministically compiles the selected story excerpt, 
 
 For original characters the image model uses /images/generations.
 
-For non-original characters the pipeline searches the web automatically:
+For non-original characters the pipeline searches the web automatically; the user never supplies or searches for references:
 
-1. Search the optional configured image-search service and Bing Images.
-2. Rank character sheets, portraits, official-site, and work-related results first; demote screenshots, scene images, wallpapers, and fan art.
+1. `character-image-search-query@1.0.0` uses the story TEXT model to generate queries that must contain the exact character name and exact source work.
+2. Search the optional configured image-search service and Bing Images. Candidates that do not contain both identities, or that indicate fan art, cosplay, or wallpaper, are rejected before any vision call.
 3. Require public HTTPS image URLs, reject private DNS addresses, and validate every redirect.
-4. Download and cache the usable character-appearance reference, then call /images/edits with it as multipart input. The reference controls only facial features, hair, eyes, species/race traits, anatomy, clothing, and signature items; its scene and composition are ignored.
-5. If no reference is found, continue through /images/generations and send the complete character manifest, background, source game/anime/work, and selected story excerpt to the image model.
+4. `character-reference-verification@1.0.0` sends the candidate to the story vision-capable TEXT model. Only a match with at least 0.75 confidence and extracted visual traits can be cached. Old unverified cache rows are never reused.
+5. The verified original-work appearance has absolute priority over scene, style, composition, and supplemental instructions. If no candidate passes, the image model creates the initial appearance from the character manifest, background, and source work instead of using an uncertain picture.
+6. Qwen native editing accepts up to three automatically selected references. Prompt extension is disabled for tighter identity control; OpenAI-compatible editing uses the highest-priority reference.
+
+Every story participant owns a `StoryCharacterAppearance` record. The first accepted image establishes a story-line anchor. Later images automatically reuse the verified original-work reference first and the story anchor second. Face, facial features, hair structure/color, eye color, skin, species/race, anatomy, fixed accessories, and signature items remain immutable. Clothing and temporary accessories may change only when the selected story text explicitly changes them. Deleting an anchor image sets the database reference to null and removes the image file; immutable text traits remain so no deleted image is retained or reused.
 
 `character-appearance-key-points@1.0.0` extracts character-only facts from the manifest, source work, background, and reference source, then injects those facts into the provider prompt. A reference image is never treated as the target scene: only facial features, hair, eyes, skin, species/race, anatomy, clothing, and signature items are retained; background, pose, action, lighting, camera, composition, and plot are discarded.
 
@@ -107,3 +110,9 @@ The `/vision` workspace accepts one PNG, JPEG, WebP, or GIF image up to 10 MB, a
 - The response contains model text, model identity, latency, token usage, and Skill version
 - Images are processed in memory and are not persisted
 - Calls are recorded as TEXT model usage
+
+# P7.4 provider reliability
+
+Text, image, and vision providers now map upstream authentication, quota, rate-limit, endpoint, model, content-policy, timeout, empty-response, and server failures to stable Chinese API errors without exposing API keys or raw provider payloads. An application-wide exception filter gives unknown failures a consistent response and server-side log correlation.
+
+Stored image deletion retries three times. Database/image metadata is deleted in one controlled flow; a permanent storage failure is surfaced instead of silently leaving an inconsistent record.

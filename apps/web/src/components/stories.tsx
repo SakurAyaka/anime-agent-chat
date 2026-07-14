@@ -23,6 +23,7 @@ interface Story {
   premise: string;
   status: "ACTIVE" | "ARCHIVED";
   character: { name: string };
+  participants?: Array<{ character: { name: string }; role: string }>;
   modelConfig: { name: string };
   turns: Array<{ content: string }>;
 }
@@ -60,10 +61,27 @@ export function Stories() {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     try {
+      const primaryCharacterId = String(form.get("characterId") ?? "");
+      const supportingCharacterIds = form
+        .getAll("supportingCharacterIds")
+        .map(String)
+        .filter((characterId) => characterId !== primaryCharacterId);
       const story = await api<{ id: string }>("/stories", {
         method: "POST",
         body: JSON.stringify({
-          characterId: form.get("characterId"),
+          characterId: primaryCharacterId,
+          participants: [
+            {
+              characterId: primaryCharacterId,
+              role: "PRIMARY",
+              displayOrder: 0,
+            },
+            ...supportingCharacterIds.map((characterId, index) => ({
+              characterId,
+              role: "SUPPORTING",
+              displayOrder: index + 1,
+            })),
+          ],
           modelConfigId: form.get("modelConfigId"),
           title: form.get("title") || undefined,
           premise: form.get("premise"),
@@ -121,6 +139,22 @@ export function Stories() {
             ))}
           </select>
         </label>
+        <fieldset>
+          <legend>配角（可多选，最多再选 7 名）</legend>
+          <div className="button-row">
+            {characters.map((item) => (
+              <label key={item.id} className="inline-check">
+                <input
+                  type="checkbox"
+                  name="supportingCharacterIds"
+                  value={item.id}
+                />
+                {item.name}
+              </label>
+            ))}
+          </div>
+          <small>如果同时勾选了主角，系统会自动去重。</small>
+        </fieldset>
         <label>
           模型配置
           <select name="modelConfigId" required defaultValue="">
@@ -171,7 +205,11 @@ export function Stories() {
       <section className="list">
         {items.map((item) => (
           <article className="feature-card" key={item.id}>
-            <span className="badge">{item.character.name}</span>
+            <span className="badge">
+              {item.participants
+                ?.map((participant) => participant.character.name)
+                .join(" · ") || item.character.name}
+            </span>
             <h2>
               <Link href={`/stories/${item.id}`}>{item.title}</Link>
             </h2>

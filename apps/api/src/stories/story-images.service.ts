@@ -6,17 +6,27 @@ import { parseInput } from '../common/zod';
 import { DomainError } from '../common/domain-error';
 import { ModelConfigService } from '../models/model-config.service';
 import { OpenAiCompatibleImageProvider } from '../models/openai-compatible-image.provider';
+import {
+  OpenAiCompatibleProvider,
+  type ProviderConfig,
+} from '../models/openai-compatible.provider';
 import { CharacterImageResearchService } from '../characters/character-image-research.service';
+import { CharacterResearchService } from '../characters/character-research.service';
 import {
   characterAppearanceKeyPointsSkill,
+  characterCanonicalAppearanceSkill,
   storyImagePromptSkill,
+  storyImageSceneCharacterSkill,
 } from '../agents/skills';
 import { StoryImageStorageService } from './story-image-storage.service';
 
 type SourceProfile = {
   sourceTitle?: string;
+  canonBoundary?: string;
   canonCharacterName?: string;
 };
+
+type RuntimeConfig = ProviderConfig & { id: string };
 
 @Injectable()
 export class StoryImagesService {
@@ -24,6 +34,8 @@ export class StoryImagesService {
     private readonly prisma: PrismaService,
     private readonly configs: ModelConfigService,
     private readonly provider: OpenAiCompatibleImageProvider,
+    private readonly characterResearch: CharacterResearchService,
+    private readonly textProvider: OpenAiCompatibleProvider,
     private readonly imageResearch: CharacterImageResearchService,
     private readonly storage: StoryImageStorageService,
   ) {}
@@ -35,6 +47,15 @@ export class StoryImagesService {
       include: {
         character: true,
         characterVersion: true,
+        participants: {
+          where: { status: 'ACTIVE' },
+          orderBy: [{ displayOrder: 'asc' }, { createdAt: 'asc' }],
+          include: {
+            character: true,
+            characterVersion: true,
+            appearance: { include: { anchorImage: true } },
+          },
+        },
         turns: { where: { id: data.turnId }, take: 1 },
       },
     });
@@ -54,80 +75,279 @@ export class StoryImagesService {
       data.modelConfigId,
       'IMAGE',
     );
-    const source = (story.character.sourceProfile ?? {}) as SourceProfile;
-    const basePrompt = storyImagePromptSkill
-      .buildMessages({
-        characterName: story.character.name,
-        characterType: story.character.type,
+    const textConfig = (await this.configs.runtime(
+      ownerId,
+      story.modelConfigId,
+      'TEXT',
+    )) as RuntimeConfig;
+    const candidates = story.participants.map((participant) => {
+      const source = (participant.character.sourceProfile ??
+        {}) as SourceProfile;
+      return {
+        participantId: participant.id,
+        name: participant.character.name,
+        aliases: this.characterAliases(
+          participant.character.name,
+          participant.character.sourceProfile,
+          participant.characterVersion.manifest,
+        ),
         sourceTitle: source.sourceTitle,
-        characterManifest: story.characterVersion.manifest,
+      };
+    });
+    const participantById = new Map(
+      story.participants.map((participant) => [participant.id, participant]),
+    );
+    let sceneDescription = data.excerpt;
+    let sceneCharacters: Array<{
+      participantId: string;
+      mentionCount: number;
+      actionSummary: string;
+      visualState: string;
+    }> = [];
+    try {
+      const analysisResult = await this.textProvider.complete(
+        textConfig,
+        storyImageSceneCharacterSkill.buildMessages({
+          selectedText: data.excerpt,
+          candidates,
+        }),
+        { maxTokens: 1600, temperature: 0 },
+      );
+      await this.recordTextUsage(
+        ownerId,
+        textConfig.id,
+        'INTENT',
+        analysisResult,
+        true,
+      );
+      const parsed = storyImageSceneCharacterSkill.parse!(
+        analysisResult.content,
+      );
+      const seen = new Set<string>();
+      sceneCharacters = (
+        Array.isArray(parsed.characters) ? parsed.characters : []
+      )
+        .filter(
+          (character) =>
+            character?.scenePresent === true &&
+            participantById.has(character.participantId) &&
+            !seen.has(character.participantId),
+        )
+        .map((character) => {
+          seen.add(character.participantId);
+          return {
+            participantId: character.participantId,
+            mentionCount: this.positiveInteger(character.mentionCount),
+            actionSummary: this.optionalString(character.actionSummary),
+            visualState: this.optionalString(character.visualState),
+          };
+        })
+        .sort((left, right) => right.mentionCount - left.mentionCount);
+      sceneDescription =
+        this.optionalString(parsed.sceneDescription) || data.excerpt;
+    } catch {
+      sceneCharacters = candidates
+        .map((candidate) => ({
+          participantId: candidate.participantId,
+          mentionCount: candidate.aliases.reduce(
+            (total, alias) =>
+              total + this.countOccurrences(data.excerpt, alias),
+            0,
+          ),
+          actionSummary: '',
+          visualState: '',
+        }))
+        .filter((character) => character.mentionCount > 0)
+        .sort((left, right) => right.mentionCount - left.mentionCount);
+    }
+
+    const selectedParticipants = sceneCharacters.flatMap((sceneCharacter) => {
+      const participant = participantById.get(sceneCharacter.participantId);
+      return participant ? [{ participant, sceneCharacter }] : [];
+    });
+
+    await this.prisma.storyCharacterAppearance.updateMany({
+      where: { storyId, anchorImageId: { not: null } },
+      data: { anchorImageId: null },
+    });
+
+    const appearanceRecords: Array<{
+      participantId: string;
+      characterName: string;
+      characterType: 'ORIGINAL' | 'NON_ORIGINAL';
+      sourceTitle?: string;
+      mentionCount: number;
+      actionSummary: string;
+      visualState: string;
+      immutableTraits: string;
+      canonicalReferenceId?: string;
+    }> = [];
+
+    for (const { participant, sceneCharacter } of selectedParticipants) {
+      const source = (participant.character.sourceProfile ??
+        {}) as SourceProfile;
+      const canonicalName =
+        source.canonCharacterName || participant.character.name;
+      const canonicalReference =
+        participant.character.type === 'NON_ORIGINAL' && source.sourceTitle
+          ? ((await this.imageResearch.cached(
+              participant.character.id,
+              canonicalName,
+              source.sourceTitle,
+            )) ?? undefined)
+          : undefined;
+      const existingAppearance = participant.appearance;
+      const existingState = this.objectValue(existingAppearance?.mutableState);
+      let researchedCanon = this.relevantResearchText(
+        source.canonBoundary,
+        canonicalName,
+        source.sourceTitle,
+      );
+      if (
+        participant.character.type === 'NON_ORIGINAL' &&
+        source.sourceTitle &&
+        existingAppearance?.sourceKind !== 'CANONICAL_APPEARANCE_TEXT_V2'
+      ) {
+        try {
+          const fresh = await this.characterResearch.research(
+            canonicalName,
+            source.sourceTitle,
+          );
+          researchedCanon = [
+            this.relevantResearchText(
+              fresh.background,
+              canonicalName,
+              source.sourceTitle,
+            ),
+            researchedCanon,
+          ]
+            .filter(Boolean)
+            .join('\n\n')
+            .slice(0, 8000);
+        } catch {
+          // The configured model can still use canonical knowledge when search is unavailable.
+        }
+      }
+
+      const manifest = this.objectValue(participant.characterVersion.manifest);
+      const identity = this.objectValue(manifest.identity);
+      const compiledTraits = characterAppearanceKeyPointsSkill
+        .buildMessages({
+          characterName: participant.character.name,
+          sourceTitle: source.sourceTitle,
+          characterManifest: participant.characterVersion.manifest,
+          reference: canonicalReference
+            ? {
+                visualTraits: canonicalReference.visualTraits,
+              }
+            : undefined,
+        })
+        .map((message) => message.content)
+        .join('\n');
+      const canonicalArchive =
+        existingAppearance?.sourceKind === 'CANONICAL_APPEARANCE_TEXT_V2' &&
+        existingAppearance.immutableTraits.trim()
+          ? {
+              immutableTraits: existingAppearance.immutableTraits,
+              confidence: this.finiteNumber(
+                existingState.canonicalConfidence,
+                1,
+              ),
+              evidenceBasis: this.stringArray(existingState.evidenceBasis),
+            }
+          : await this.buildCanonicalAppearance({
+              ownerId,
+              runtime: textConfig,
+              characterType: participant.character.type,
+              characterName: participant.character.name,
+              canonicalName,
+              sourceTitle: source.sourceTitle,
+              explicitAppearance: this.optionalString(identity.appearance),
+              species: this.optionalString(identity.species),
+              ageDescription: this.optionalString(identity.ageDescription),
+              researchedCanon,
+              verifiedVisualTraits: canonicalReference?.visualTraits,
+              fallback: compiledTraits,
+            });
+      const immutableTraits = canonicalArchive.immutableTraits;
+      const canonicalReferenceId =
+        canonicalReference?.id ?? existingAppearance?.canonicalReferenceId;
+      await this.prisma.storyCharacterAppearance.upsert({
+        where: { participantId: participant.id },
+        create: {
+          storyId,
+          participantId: participant.id,
+          characterId: participant.characterId,
+          characterVersionId: participant.characterVersionId,
+          canonicalReferenceId,
+          immutableTraits,
+          mutableState: {
+            appearanceVersion: 2,
+            canonicalConfidence: canonicalArchive.confidence,
+            evidenceBasis: canonicalArchive.evidenceBasis,
+            visualState: sceneCharacter.visualState,
+            actionSummary: sceneCharacter.actionSummary,
+          },
+          sourceKind: 'CANONICAL_APPEARANCE_TEXT_V2',
+        },
+        update: {
+          immutableTraits,
+          canonicalReferenceId,
+          anchorImageId: null,
+          mutableState: {
+            ...existingState,
+            appearanceVersion: 2,
+            canonicalConfidence: canonicalArchive.confidence,
+            evidenceBasis: canonicalArchive.evidenceBasis,
+            visualState: sceneCharacter.visualState,
+            actionSummary: sceneCharacter.actionSummary,
+          },
+          sourceKind: 'CANONICAL_APPEARANCE_TEXT_V2',
+        },
+      });
+      appearanceRecords.push({
+        participantId: participant.id,
+        characterName: participant.character.name,
+        characterType: participant.character.type,
+        sourceTitle: source.sourceTitle,
+        mentionCount: sceneCharacter.mentionCount,
+        actionSummary: sceneCharacter.actionSummary,
+        visualState: sceneCharacter.visualState,
+        immutableTraits,
+        canonicalReferenceId: canonicalReference?.id,
+      });
+    }
+
+    const providerPrompt = storyImagePromptSkill
+      .buildMessages({
         storyPremise: story.premise,
         worldSetting: story.worldSetting,
         excerpt: data.excerpt,
         instruction: data.instruction,
+        sceneDescription,
+        characters: appearanceRecords.map((appearance) => ({
+          name: appearance.characterName,
+          characterType: appearance.characterType,
+          sourceTitle: appearance.sourceTitle,
+          mentionCount: appearance.mentionCount,
+          actionSummary: appearance.actionSummary,
+          visualState: appearance.visualState,
+          immutableTraits: appearance.immutableTraits,
+        })),
       })
       .map((message) => message.content)
       .join('\n');
+    const constraints = appearanceRecords.length
+      ? `必须恰好绘制${appearanceRecords.length}名已有角色卡人物，不得遗漏、增加、复制或融合；角色身份、作品来源与文字外貌特征必须正确对应。`
+      : '选中文本没有匹配到已有角色卡人物；画面中不得出现人物、路人或人形剪影。';
 
-    const constraints =
-      story.character.type === 'NON_ORIGINAL'
-        ? '优先依据联网取得的人物形象参考图锁定脸型、发型、瞳色、种族特征、服饰和标志物；参考图的场景、动作和构图一律忽略。若找不到参考图，则以人物设定清单、人物背景和来源作品信息为唯一外观依据。'
-        : '必须遵守角色清单中的物种、种族、解剖结构、外貌、服饰与标志特征。';
-
-    let reference:
-      | NonNullable<
-          Awaited<ReturnType<CharacterImageResearchService['resolve']>>
-        >
-      | undefined;
-    if (story.character.type === 'NON_ORIGINAL' && source.sourceTitle) {
-      reference =
-        (await this.imageResearch.resolve(
-          story.character.id,
-          source.canonCharacterName || story.character.name,
-          source.sourceTitle,
-        )) ?? undefined;
-    }
-
-    const appearanceKeyPoints = characterAppearanceKeyPointsSkill
-      .buildMessages({
-        characterName: story.character.name,
-        sourceTitle: source.sourceTitle,
-        characterManifest: story.characterVersion.manifest,
-        reference: reference
-          ? {
-              sourceTitle: reference.sourceTitle,
-              sourceDomain: reference.sourceDomain,
-            }
-          : undefined,
-      })
-      .map((message) => message.content)
-      .join('\n');
-    const referenceGuidance = reference
-      ? '已附人物形象参考图，但该图片仅供参考。先结合“人物形象要点”核对脸型、五官、发型、发色、瞳色、肤色、物种/种族特征、身体结构、服饰和标志物；不要复制参考图中的背景、姿势、动作、光线、镜头、构图或情节。'
-      : story.character.type === 'NON_ORIGINAL'
-        ? '未找到可用的人物形象参考图。请完全依据以下人物设定清单、人物背景及来源作品信息绘制人物，不得自行添加未记载的种族或身体特征。来源作品：' +
-          (source.sourceTitle ?? '未提供') +
-          '。人物设定与背景：' +
-          JSON.stringify(story.characterVersion.manifest)
-        : '';
-
-    const providerPrompt = [
-      basePrompt,
-      appearanceKeyPoints,
-      referenceGuidance,
-      '硬性约束：' + constraints,
-    ]
-      .filter(Boolean)
-      .join('\n');
-
+    const finalPrompt = providerPrompt;
     const result = await this.provider.generate(
       imageConfig,
-      providerPrompt,
+      finalPrompt,
       data.size,
-      reference
-        ? { bytes: reference.bytes, mimeType: reference.mimeType }
-        : undefined,
     );
+    const totalLatencyMs = result.latencyMs;
     const storageId = randomUUID();
     const fileName = await this.storage.save(
       storageId,
@@ -141,24 +361,32 @@ export class StoryImagesService {
           storyId,
           turnId: turn.id,
           modelConfigId: imageConfig.id,
-          prompt: providerPrompt,
+          prompt: finalPrompt,
           constraints,
           fileName,
           mimeType: result.mimeType,
           size: data.size,
-          referenceImageUrl: reference?.imageUrl,
-          referenceSourceUrl: reference?.sourcePageUrl,
           metadata: {
             skill: `${storyImagePromptSkill.id}@${storyImagePromptSkill.version}`,
+            sceneAnalysisSkill: `${storyImageSceneCharacterSkill.id}@${storyImageSceneCharacterSkill.version}`,
             appearanceSkill: `${characterAppearanceKeyPointsSkill.id}@${characterAppearanceKeyPointsSkill.version}`,
-            appearanceKeyPoints,
-            providerMode: reference
-              ? 'IMAGE_EDIT_WITH_CHARACTER_REFERENCE'
-              : story.character.type === 'NON_ORIGINAL'
-                ? 'IMAGE_GENERATION_FROM_CHARACTER_PROFILE'
-                : 'IMAGE_GENERATION',
-            latencyMs: result.latencyMs,
-            referenceDomain: reference?.sourceDomain,
+            canonicalAppearanceSkill: `${characterCanonicalAppearanceSkill.id}@${characterCanonicalAppearanceSkill.version}`,
+            appearanceResearchMode: 'TEXT_WEB_RESEARCH_AND_PERSISTED_CANON',
+            sceneCharacterCount: appearanceRecords.length,
+            sceneCharacters: appearanceRecords.map((appearance) => ({
+              participantId: appearance.participantId,
+              name: appearance.characterName,
+              sourceTitle: appearance.sourceTitle,
+              mentionCount: appearance.mentionCount,
+              canonicalReferenceId: appearance.canonicalReferenceId,
+            })),
+            providerMode: 'TEXT_ONLY_APPEARANCE_TRAITS',
+            referenceImagesPassedToProvider: 0,
+            attempts: 1,
+            evaluation: null,
+            imageInspectionMode: 'DISABLED_NO_VISION_MODEL_PURPOSE',
+            latencyMs: totalLatencyMs,
+            promptExtend: false,
           },
         },
         include: {
@@ -173,7 +401,7 @@ export class StoryImagesService {
         usageType: 'IMAGE',
         inputTokens: 0,
         outputTokens: 0,
-        latencyMs: result.latencyMs,
+        latencyMs: totalLatencyMs,
         success: true,
       });
       return image;
@@ -181,6 +409,200 @@ export class StoryImagesService {
       await this.storage.remove(fileName);
       throw error;
     }
+  }
+  private characterAliases(
+    name: string,
+    sourceProfile: unknown,
+    manifest: unknown,
+  ) {
+    const source = this.objectValue(sourceProfile);
+    const manifestObject = this.objectValue(manifest);
+    const identity = this.objectValue(manifestObject.identity);
+    const values = [
+      name,
+      source.canonCharacterName,
+      identity.nickname,
+      identity.alias,
+      ...this.stringArray(identity.aliases),
+      ...this.stringArray(identity.nicknames),
+    ];
+    return values
+      .filter(
+        (value): value is string =>
+          typeof value === 'string' && value.trim().length > 0,
+      )
+      .map((value) => value.trim())
+      .filter((value, index, items) => items.indexOf(value) === index);
+  }
+
+  private countOccurrences(text: string, expected: string) {
+    const source = text.toLocaleLowerCase();
+    const value = expected.trim().toLocaleLowerCase();
+    if (!value) return 0;
+    let count = 0;
+    let offset = 0;
+    while ((offset = source.indexOf(value, offset)) >= 0) {
+      count += 1;
+      offset += value.length;
+    }
+    return count;
+  }
+
+  private objectValue(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  }
+
+  private stringArray(value: unknown) {
+    return Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === 'string')
+      : [];
+  }
+  private optionalString(value: unknown) {
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  private positiveInteger(value: unknown) {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0
+      ? Math.floor(value)
+      : 1;
+  }
+
+  private async buildCanonicalAppearance(input: {
+    ownerId: string;
+    runtime: RuntimeConfig;
+    characterType: 'ORIGINAL' | 'NON_ORIGINAL';
+    characterName: string;
+    canonicalName: string;
+    sourceTitle?: string;
+    explicitAppearance: string;
+    species: string;
+    ageDescription: string;
+    researchedCanon: string;
+    verifiedVisualTraits?: string;
+    fallback: string;
+  }) {
+    try {
+      const result = await this.textProvider.complete(
+        input.runtime,
+        characterCanonicalAppearanceSkill.buildMessages({
+          characterType: input.characterType,
+          characterName: input.characterName,
+          canonicalName: input.canonicalName,
+          sourceTitle: input.sourceTitle,
+          explicitAppearance: input.explicitAppearance || undefined,
+          species: input.species || undefined,
+          ageDescription: input.ageDescription || undefined,
+          researchedCanon: input.researchedCanon || undefined,
+          verifiedVisualTraits: input.verifiedVisualTraits,
+        }),
+        { maxTokens: 1400, temperature: 0 },
+      );
+      await this.recordTextUsage(
+        input.ownerId,
+        input.runtime.id,
+        'INTENT',
+        result,
+        true,
+      );
+      const parsed = characterCanonicalAppearanceSkill.parse!(result.content);
+      const fixedTraits = this.compactStrings(parsed.fixedTraits);
+      const signatureOutfit = this.compactStrings(parsed.signatureOutfit);
+      const forbiddenTraits = this.compactStrings(parsed.forbiddenTraits);
+      if (!fixedTraits.length && !signatureOutfit.length) {
+        throw new Error('EMPTY_CANONICAL_APPEARANCE');
+      }
+      const identitySummary =
+        this.optionalString(parsed.identitySummary) ||
+        [
+          input.canonicalName,
+          input.sourceTitle ? `（${input.sourceTitle}）` : '',
+        ].join('');
+      return {
+        immutableTraits: [
+          `身份锚点：${identitySummary}`,
+          fixedTraits.length ? `固定外貌：${fixedTraits.join('；')}` : '',
+          signatureOutfit.length
+            ? `原作识别服装：${signatureOutfit.join('；')}（服饰可随剧情合理变化，但身份识别元素保持一致）`
+            : '',
+          forbiddenTraits.length
+            ? `禁止走样：${forbiddenTraits.join('；')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        confidence: Math.max(
+          0,
+          Math.min(1, this.finiteNumber(parsed.confidence, 0.5)),
+        ),
+        evidenceBasis: this.compactStrings(parsed.evidenceBasis),
+      };
+    } catch {
+      return {
+        immutableTraits: input.fallback,
+        confidence: 0,
+        evidenceBasis: ['角色卡与作品身份回退档案'],
+      };
+    }
+  }
+
+  private relevantResearchText(
+    text: string | undefined,
+    characterName: string,
+    sourceTitle?: string,
+  ) {
+    if (!text?.trim()) return '';
+    const blocks = text
+      .split(/\n{2,}/)
+      .map((block) => block.trim())
+      .filter(Boolean);
+    const character = this.normalizeIdentity(characterName);
+    const source = this.normalizeIdentity(sourceTitle ?? '');
+    const containsCharacter = (block: string) =>
+      this.normalizeIdentity(block).includes(character);
+    const strict = source
+      ? blocks.filter((block) => {
+          const normalized = this.normalizeIdentity(block);
+          return normalized.includes(character) && normalized.includes(source);
+        })
+      : blocks.filter(containsCharacter);
+    return (strict.length ? strict : blocks.filter(containsCharacter))
+      .join('\n\n')
+      .slice(0, 8000);
+  }
+
+  private normalizeIdentity(value: string) {
+    return value.toLocaleLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+  }
+
+  private compactStrings(value: unknown) {
+    return this.stringArray(value)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 8);
+  }
+
+  private finiteNumber(value: unknown, fallback: number) {
+    return typeof value === 'number' && Number.isFinite(value)
+      ? value
+      : fallback;
+  }
+
+  private recordTextUsage(
+    ownerId: string,
+    modelConfigId: string,
+    usageType: 'INTENT' | 'EVALUATION',
+    result: { latencyMs: number; inputTokens: number; outputTokens: number },
+    success: boolean,
+  ) {
+    return this.configs.recordUsage({
+      userId: ownerId,
+      modelConfigId,
+      usageType,
+      ...result,
+      success,
+    });
   }
 
   async content(ownerId: string, storyId: string, imageId: string) {

@@ -9,51 +9,135 @@ interface Candidate {
   title?: string;
 }
 
+export interface ReferenceVerification {
+  matches: boolean;
+  confidence: number;
+  visualTraits: string;
+  evidence: string[];
+  rejectionReason?: string;
+}
+
+export interface ReferenceVerificationInput {
+  characterName: string;
+  sourceTitle: string;
+  candidateTitle?: string;
+  candidateDomain: string;
+  bytes: Uint8Array;
+  mimeType: string;
+}
+
 export interface WebCharacterReference {
+  id: string;
   imageUrl: string;
   sourcePageUrl: string;
   sourceTitle?: string;
   sourceDomain: string;
-  bytes: Uint8Array;
-  mimeType: string;
+  visualTraits: string;
+  confidence: number;
 }
 
 @Injectable()
 export class CharacterImageResearchService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async resolve(
+  async cached(
     characterId: string,
     characterName: string,
     sourceTitle: string,
   ): Promise<WebCharacterReference | null> {
     const cached = await this.prisma.characterReferenceImage.findFirst({
-      where: { characterId },
-      orderBy: { updatedAt: 'desc' },
+      where: {
+        characterId,
+        validatedAt: { not: null },
+        verifiedCharacterName: { equals: characterName, mode: 'insensitive' },
+        verifiedSourceTitle: { equals: sourceTitle, mode: 'insensitive' },
+        visualTraits: { not: null },
+      },
+      orderBy: [{ official: 'desc' }, { updatedAt: 'desc' }],
     });
-    if (cached) {
-      try {
-        const image = await this.download(cached.imageUrl);
-        return {
-          imageUrl: cached.imageUrl,
-          sourcePageUrl: cached.sourcePageUrl,
-          sourceTitle: cached.sourceTitle ?? undefined,
-          sourceDomain: cached.sourceDomain,
-          ...image,
-        };
-      } catch {
-        // Cached links can expire. Continue with a fresh online search.
-      }
+    if (!cached?.visualTraits) return null;
+    const validation = this.objectValue(cached.validation);
+    return {
+      id: cached.id,
+      imageUrl: cached.imageUrl,
+      sourcePageUrl: cached.sourcePageUrl,
+      sourceTitle: cached.sourceTitle ?? undefined,
+      sourceDomain: cached.sourceDomain,
+      visualTraits: cached.visualTraits,
+      confidence: this.numberValue(validation.confidence, 1),
+    };
+  }
+
+  async resolve(
+    characterId: string,
+    characterName: string,
+    sourceTitle: string,
+    options: {
+      queries?: string[] | (() => Promise<string[]>);
+      verify: (
+        input: ReferenceVerificationInput,
+      ) => Promise<ReferenceVerification | null>;
+    },
+  ): Promise<WebCharacterReference | null> {
+    const cached = await this.prisma.characterReferenceImage.findFirst({
+      where: {
+        characterId,
+        validatedAt: { not: null },
+        verifiedCharacterName: { equals: characterName, mode: 'insensitive' },
+        verifiedSourceTitle: { equals: sourceTitle, mode: 'insensitive' },
+        visualTraits: { not: null },
+      },
+      orderBy: [{ official: 'desc' }, { updatedAt: 'desc' }],
+    });
+    if (cached?.visualTraits) {
+      const validation = this.objectValue(cached.validation);
+      return {
+        id: cached.id,
+        imageUrl: cached.imageUrl,
+        sourcePageUrl: cached.sourcePageUrl,
+        sourceTitle: cached.sourceTitle ?? undefined,
+        sourceDomain: cached.sourceDomain,
+        visualTraits: cached.visualTraits,
+        confidence: this.numberValue(validation.confidence, 1),
+      };
     }
 
-    const candidates = await this.search(characterName, sourceTitle);
-    for (const candidate of candidates) {
+    const generatedQueries =
+      typeof options.queries === 'function'
+        ? await options.queries()
+        : options.queries;
+    const candidates = await this.search(
+      characterName,
+      sourceTitle,
+      generatedQueries,
+    );
+    for (const candidate of candidates.slice(0, 6)) {
+      if (!this.matchesIdentityText(candidate, characterName, sourceTitle)) {
+        continue;
+      }
       const pageDomain = this.domain(candidate.pageUrl);
       if (!pageDomain) continue;
       try {
         await this.assertPublicHttps(candidate.pageUrl);
         const image = await this.download(candidate.imageUrl);
-        await this.prisma.characterReferenceImage.upsert({
+        const verification = await options.verify({
+          characterName,
+          sourceTitle,
+          candidateTitle: candidate.title,
+          candidateDomain: pageDomain,
+          ...image,
+        });
+        if (
+          !verification?.matches ||
+          verification.confidence < 0.75 ||
+          !verification.visualTraits.trim()
+        ) {
+          continue;
+        }
+        const official = /official|官网|官方/.test(
+          `${candidate.title ?? ''} ${candidate.pageUrl}`.toLowerCase(),
+        );
+        const saved = await this.prisma.characterReferenceImage.upsert({
           where: {
             characterId_imageUrl: { characterId, imageUrl: candidate.imageUrl },
           },
@@ -64,25 +148,45 @@ export class CharacterImageResearchService {
             sourceTitle: candidate.title,
             sourceDomain: pageDomain,
             mimeType: image.mimeType,
-            official: false,
+            official,
+            verifiedCharacterName: characterName,
+            verifiedSourceTitle: sourceTitle,
+            visualTraits: verification.visualTraits.trim(),
+            validation: {
+              mode: 'VISION_MODEL',
+              confidence: verification.confidence,
+              evidence: verification.evidence,
+            },
+            validatedAt: new Date(),
           },
           update: {
             sourcePageUrl: candidate.pageUrl,
             sourceTitle: candidate.title,
             sourceDomain: pageDomain,
             mimeType: image.mimeType,
-            official: false,
+            official,
+            verifiedCharacterName: characterName,
+            verifiedSourceTitle: sourceTitle,
+            visualTraits: verification.visualTraits.trim(),
+            validation: {
+              mode: 'VISION_MODEL',
+              confidence: verification.confidence,
+              evidence: verification.evidence,
+            },
+            validatedAt: new Date(),
           },
         });
         return {
+          id: saved.id,
           imageUrl: candidate.imageUrl,
           sourcePageUrl: candidate.pageUrl,
           sourceTitle: candidate.title,
           sourceDomain: pageDomain,
-          ...image,
+          visualTraits: verification.visualTraits.trim(),
+          confidence: verification.confidence,
         };
       } catch {
-        // Try the next public image candidate.
+        // Reject unverifiable candidates and continue automatically.
       }
     }
     return null;
@@ -91,31 +195,97 @@ export class CharacterImageResearchService {
   private async search(
     name: string,
     sourceTitle: string,
+    generatedQueries: string[] = [],
   ): Promise<Candidate[]> {
-    const query = sourceTitle + ' ' + name + ' 人物立绘 角色设定图 头像 外貌';
-    const configured = await this.searchConfigured(query);
-    const bing = await this.searchBing(query);
+    const required = `${sourceTitle} ${name}`;
+    const queries = [
+      ...generatedQueries,
+      `${required} 官方 角色立绘 设定图`,
+      `${required} character official profile full body`,
+      `${required} 游戏 番剧 角色档案 外貌`,
+    ]
+      .map((query) => query.trim())
+      .filter(
+        (query, index, items) =>
+          query &&
+          items.indexOf(query) === index &&
+          this.queryHasIdentity(query, name, sourceTitle),
+      )
+      .slice(0, 4);
+    const groups = await Promise.all(
+      queries.map(async (query) => [
+        ...(await this.searchConfigured(query)),
+        ...(await this.searchBing(query)),
+      ]),
+    );
     const seen = new Set<string>();
-    return [...configured, ...bing]
+    return groups
+      .flat()
       .filter((item) => {
-        const key = `${item.pageUrl}
-${item.imageUrl}`;
+        const key = `${item.pageUrl}\n${item.imageUrl}`;
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
       })
-      .sort((left, right) => this.score(right) - this.score(left));
+      .sort(
+        (left, right) =>
+          this.score(right, name, sourceTitle) -
+          this.score(left, name, sourceTitle),
+      );
   }
 
-  private score(candidate: Candidate) {
-    const value = `${candidate.title ?? ''} ${candidate.pageUrl}`.toLowerCase();
+  private score(candidate: Candidate, name: string, sourceTitle: string) {
+    const value = this.searchableText(candidate);
     let score = 0;
+    if (this.includesNormalized(value, name)) score += 20;
+    if (this.includesNormalized(value, sourceTitle)) score += 20;
     if (/official|官网|官方/.test(value)) score += 10;
-    if (/立绘|设定|character|profile|portrait/.test(value)) score += 6;
+    if (/立绘|设定|character|profile|portrait|full.?body/.test(value))
+      score += 6;
     if (/wiki|fandom|萌娘|baike/.test(value)) score += 2;
-    if (/pinterest|wallpaper|壁纸|同人/.test(value)) score -= 4;
+    if (/pinterest|wallpaper|壁纸|同人|fanart|cosplay/.test(value)) score -= 20;
     if (/screenshot|截图|场景|scene|cg/.test(value)) score -= 6;
     return score;
+  }
+
+  private queryHasIdentity(query: string, name: string, sourceTitle: string) {
+    const value = this.normalize(query);
+    return (
+      value.includes(this.normalize(name)) &&
+      value.includes(this.normalize(sourceTitle))
+    );
+  }
+
+  private matchesIdentityText(
+    candidate: Candidate,
+    name: string,
+    sourceTitle: string,
+  ) {
+    const value = this.searchableText(candidate);
+    return (
+      this.includesNormalized(value, name) &&
+      this.includesNormalized(value, sourceTitle) &&
+      !/同人|fanart|cosplay|壁纸|wallpaper/.test(value)
+    );
+  }
+
+  private searchableText(candidate: Candidate) {
+    let pageUrl = candidate.pageUrl;
+    try {
+      pageUrl = decodeURIComponent(pageUrl);
+    } catch {
+      // Keep the original URL.
+    }
+    return this.normalize(`${candidate.title ?? ''} ${pageUrl}`);
+  }
+
+  private includesNormalized(value: string, expected: string) {
+    const normalized = this.normalize(expected);
+    return normalized.length >= 2 && value.includes(normalized);
+  }
+
+  private normalize(value: string) {
+    return value.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
   }
 
   private async searchConfigured(query: string): Promise<Candidate[]> {
@@ -273,6 +443,7 @@ ${item.imageUrl}`;
       return '';
     }
   }
+
   private domain(value: string) {
     try {
       const url = new URL(value);
@@ -289,5 +460,17 @@ ${item.imageUrl}`;
       .replace(/&quot;/g, '"')
       .replace(/&#39;/g, "'")
       .replace(/\u002f/g, '/');
+  }
+
+  private objectValue(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  }
+
+  private numberValue(value: unknown, fallback: number) {
+    return typeof value === 'number' && Number.isFinite(value)
+      ? value
+      : fallback;
   }
 }

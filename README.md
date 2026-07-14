@@ -54,7 +54,7 @@ pnpm --filter api test:e2e
 pnpm build
 ```
 
-## Features through P7.3
+## Features through P9
 
 - Username/password multi-user instance with first-user admin bootstrap
 - Per-user encrypted OpenAI-compatible TEXT and IMAGE model configurations with no default model
@@ -69,8 +69,13 @@ pnpm build
 - Tavern-style persistent stories with long-form summaries and keyword lorebooks
 - Story generation run tracking, rollback, failure recovery, rate limits, locking, cancellation, and admin quality metrics
 - Selected-excerpt story illustrations with local persistence and image CRUD
-- Automatic online visual-reference search and reference-image editing for non-original characters
+- Model-generated online visual-reference search, exact character/work matching, vision verification, and original-work-first editing for non-original characters
+- Per-story character appearance anchors that preserve immutable identity traits while allowing plot-driven clothing changes
 - Image-to-text workspace with OpenAI-compatible and native Qwen/DashScope formats, forwarding only the original image and user prompt
+- Unified safe provider errors for text, image, and vision calls, plus retrying image deletion
+- Multi-character stories with participant CRUD, optional per-character text models, automatic director mode, and manual speaker selection
+- Bounded multi-Agent story pipeline: director, up to four character proposals, continuity review, narrator synthesis, evaluation, and memory projection
+- Source-traceable story facts, per-character knowledge states, relationship state, and automatic cleanup after turn edits, deletion, or rollback
 
 ## Backup and restore
 
@@ -81,4 +86,4 @@ pnpm build
 
 Restore requires typing `RESTORE`. Keep `.env` with the backup: losing `MODEL_CONFIG_ENCRYPTION_KEY` makes stored model API keys unreadable.
 
-See [docs/P3_1_P6_IMPLEMENTATION.md](docs/P3_1_P6_IMPLEMENTATION.md) for the P3.1-P6 Agent pipeline and [docs/P7_IMPLEMENTATION.md](docs/P7_IMPLEMENTATION.md) for story reliability and long-form context.
+See [docs/P3_1_P6_IMPLEMENTATION.md](docs/P3_1_P6_IMPLEMENTATION.md) for the P3.1-P6 Agent pipeline, [docs/P7_IMPLEMENTATION.md](docs/P7_IMPLEMENTATION.md) for story reliability and multimodal features, and [docs/P8_P9_IMPLEMENTATION.md](docs/P8_P9_IMPLEMENTATION.md) for multi-Agent stories and fact memory.

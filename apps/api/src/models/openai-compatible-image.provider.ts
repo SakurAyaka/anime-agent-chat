@@ -1,13 +1,15 @@
 import { Injectable } from '@nestjs/common';
 import { DomainError } from '../common/domain-error';
 import type { ProviderConfig } from './openai-compatible.provider';
+import { providerError } from './provider-errors';
 
 interface ImagePayload {
   data?: Array<{ b64_json?: string; url?: string }>;
-  error?: { message?: string };
+  error?: { code?: string; message?: string };
 }
 
 interface DashScopeImagePayload {
+  code?: string;
   message?: string;
   output?: {
     choices?: Array<{
@@ -31,7 +33,7 @@ export class OpenAiCompatibleImageProvider {
     config: ProviderConfig,
     prompt: string,
     size: string,
-    reference?: ImageBinary,
+    references: ImageBinary[] = [],
   ): Promise<ImageProviderResult> {
     const started = Date.now();
     const controller = new AbortController();
@@ -42,25 +44,28 @@ export class OpenAiCompatibleImageProvider {
           config,
           prompt,
           size,
-          reference,
+          references,
           controller.signal,
           started,
         );
       }
-      const response = reference
-        ? await this.edit(config, prompt, size, reference, controller.signal)
+      const response = references[0]
+        ? await this.edit(
+            config,
+            prompt,
+            size,
+            references[0],
+            controller.signal,
+          )
         : await this.create(config, prompt, size, controller.signal);
       const body = (await response.json().catch(() => ({}))) as ImagePayload;
       if (!response.ok) {
-        throw new DomainError(
-          response.status === 429
-            ? 'IMAGE_MODEL_RATE_LIMITED'
-            : 'IMAGE_MODEL_UNAVAILABLE',
-          body.error?.message
-            ? `生图模型调用失败：${body.error.message}`
-            : `生图模型调用失败（HTTP ${response.status}）。`,
-          response.status === 429 ? 429 : 502,
-        );
+        throw providerError({
+          operation: 'IMAGE',
+          status: response.status,
+          providerCode: body.error?.code,
+          providerMessage: body.error?.message,
+        });
       }
       const item = body.data?.[0];
       if (item?.b64_json) {
@@ -111,12 +116,12 @@ export class OpenAiCompatibleImageProvider {
     config: ProviderConfig,
     prompt: string,
     size: string,
-    reference: ImageBinary | undefined,
+    references: ImageBinary[],
     signal: AbortSignal,
     started: number,
   ): Promise<ImageProviderResult> {
     const content: Array<{ image?: string; text?: string }> = [];
-    if (reference) {
+    for (const reference of references.slice(0, 3)) {
       content.push({
         image: `data:${reference.mimeType};base64,${Buffer.from(reference.bytes).toString('base64')}`,
       });
@@ -137,7 +142,9 @@ export class OpenAiCompatibleImageProvider {
           parameters: {
             n: 1,
             size: size.replace(/x/i, '*'),
-            prompt_extend: true,
+            prompt_extend: false,
+            negative_prompt:
+              'wrong character, incorrect identity, changed facial features, changed hair color, changed eye color, incorrect species, missing signature accessories, cosplay, fan art redesign',
             watermark: false,
           },
         }),
@@ -148,15 +155,12 @@ export class OpenAiCompatibleImageProvider {
       .json()
       .catch(() => ({}))) as DashScopeImagePayload;
     if (!response.ok) {
-      throw new DomainError(
-        response.status === 429
-          ? 'IMAGE_MODEL_RATE_LIMITED'
-          : 'IMAGE_MODEL_UNAVAILABLE',
-        body.message
-          ? `生图模型调用失败：${body.message}`
-          : `生图模型调用失败（HTTP ${response.status}）。`,
-        response.status === 429 ? 429 : 502,
-      );
+      throw providerError({
+        operation: 'IMAGE',
+        status: response.status,
+        providerCode: body.code,
+        providerMessage: body.message,
+      });
     }
     const imageUrl = body.output?.choices?.[0]?.message?.content?.find(
       (item) => item.image,

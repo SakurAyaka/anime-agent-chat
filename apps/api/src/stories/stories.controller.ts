@@ -39,6 +39,85 @@ export class StoriesController {
     return this.stories.get(user.id, id);
   }
 
+  @Post(':id/participants')
+  addParticipant(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.addParticipant(user.id, id, body);
+  }
+
+  @Patch(':id/participants/:participantId')
+  updateParticipant(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('participantId') participantId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.updateParticipant(user.id, id, participantId, body);
+  }
+
+  @Delete(':id/participants/:participantId')
+  async removeParticipant(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('participantId') participantId: string,
+  ) {
+    await this.stories.removeParticipant(user.id, id, participantId);
+    return { deleted: true };
+  }
+
+  @Get(':id/facts')
+  listFacts(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.stories.listFacts(user.id, id);
+  }
+
+  @Post(':id/facts')
+  createFact(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.createFact(user.id, id, body);
+  }
+
+  @Patch(':id/facts/:factId')
+  updateFact(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('factId') factId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.updateFact(user.id, id, factId, body);
+  }
+
+  @Delete(':id/facts/:factId')
+  async removeFact(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('factId') factId: string,
+  ) {
+    await this.stories.removeFact(user.id, id, factId);
+    return { deleted: true };
+  }
+
+  @Patch(':id/participants/:participantId/knowledge/:factId')
+  setParticipantKnowledge(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('participantId') participantId: string,
+    @Param('factId') factId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.setParticipantKnowledge(
+      user.id,
+      id,
+      participantId,
+      factId,
+      body,
+    );
+  }
   @Patch(':id')
   update(
     @CurrentUser() user: AuthenticatedUser,

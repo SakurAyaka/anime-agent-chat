@@ -18,6 +18,19 @@ interface ModelConfig {
   purpose: "TEXT" | "IMAGE";
   status: string;
 }
+interface Character {
+  id: string;
+  name: string;
+  status: string;
+}
+interface StoryParticipant {
+  id: string;
+  role: "PRIMARY" | "SUPPORTING" | "NARRATOR";
+  status: "ACTIVE" | "PAUSED" | "LEFT";
+  displayOrder: number;
+  character: { id: string; name: string; type: "ORIGINAL" | "NON_ORIGINAL" };
+  modelConfig?: { id: string; name: string; modelName: string } | null;
+}
 interface StoryImage {
   id: string;
   turnId?: string;
@@ -46,6 +59,7 @@ interface Story {
   status: "ACTIVE" | "ARCHIVED";
   character: { name: string; type: "ORIGINAL" | "NON_ORIGINAL" };
   modelConfig: { modelName: string };
+  participants: StoryParticipant[];
   turns: Turn[];
   loreEntries: LoreEntry[];
   images: StoryImage[];
@@ -57,6 +71,14 @@ export function StoryRoom({ id }: { id: string }) {
   const [generating, setGenerating] = useState(false);
   const [notice, setNotice] = useState("");
   const [imageModels, setImageModels] = useState<ModelConfig[]>([]);
+  const [textModels, setTextModels] = useState<ModelConfig[]>([]);
+  const [characters, setCharacters] = useState<Character[]>([]);
+  const [generationMode, setGenerationMode] = useState<"AUTO" | "MANUAL">(
+    "AUTO",
+  );
+  const [requestedParticipantIds, setRequestedParticipantIds] = useState<
+    string[]
+  >([]);
   const [imageModelId, setImageModelId] = useState("");
   const [imageTurn, setImageTurn] = useState<Turn | null>(null);
   const [imageExcerpt, setImageExcerpt] = useState("");
@@ -67,12 +89,28 @@ export function StoryRoom({ id }: { id: string }) {
   );
   const load = useCallback(async () => {
     try {
-      const [result, configs] = await Promise.all([
+      const [result, configs, characterItems] = await Promise.all([
         api<Story>("/stories/" + id),
         api<ModelConfig[]>("/model-configs"),
+        api<Character[]>("/characters"),
       ]);
       setStory(result);
       setTurns(result.turns);
+      setCharacters(characterItems.filter((item) => item.status === "ACTIVE"));
+      setTextModels(
+        configs.filter(
+          (item) => item.status === "ACTIVE" && item.purpose === "TEXT",
+        ),
+      );
+      const activeParticipantIds = result.participants
+        .filter((participant) => participant.status === "ACTIVE")
+        .map((participant) => participant.id);
+      setRequestedParticipantIds((current) => {
+        const retained = current.filter((participantId) =>
+          activeParticipantIds.includes(participantId),
+        );
+        return retained.length ? retained : activeParticipantIds;
+      });
       setImageModels(
         configs.filter(
           (item) => item.status === "ACTIVE" && item.purpose === "IMAGE",
@@ -117,6 +155,58 @@ export function StoryRoom({ id }: { id: string }) {
       await load();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "恢复故事失败");
+    }
+  }
+
+  async function addParticipant(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const target = event.currentTarget;
+    const form = new FormData(target);
+    try {
+      await api(`/stories/${id}/participants`, {
+        method: "POST",
+        body: JSON.stringify({
+          characterId: form.get("characterId"),
+          modelConfigId: form.get("modelConfigId") || undefined,
+          role: "SUPPORTING",
+          displayOrder: story?.participants.length ?? 0,
+        }),
+      });
+      target.reset();
+      setNotice("角色已加入故事。下一次生成时即可参与编排。");
+      await load();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "添加角色失败");
+    }
+  }
+
+  async function updateParticipant(
+    participant: StoryParticipant,
+    change: Partial<Pick<StoryParticipant, "role" | "status">>,
+  ) {
+    try {
+      await api(`/stories/${id}/participants/${participant.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(change),
+      });
+      await load();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "更新角色失败");
+    }
+  }
+
+  async function removeParticipant(participant: StoryParticipant) {
+    if (!window.confirm(`将“${participant.character.name}”移出这个故事？`)) {
+      return;
+    }
+    try {
+      await api(`/stories/${id}/participants/${participant.id}`, {
+        method: "DELETE",
+      });
+      setNotice("角色已移出故事；既有正文仍会保留。");
+      await load();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "移除角色失败");
     }
   }
 
@@ -248,9 +338,23 @@ export function StoryRoom({ id }: { id: string }) {
     try {
       await streamApi(
         `/stories/${id}/generate`,
-        { instruction, regenerate, clientRequestId: crypto.randomUUID() },
+        {
+          instruction,
+          regenerate,
+          clientRequestId: crypto.randomUUID(),
+          mode: generationMode,
+          requestedParticipantIds:
+            generationMode === "MANUAL" ? requestedParticipantIds : [],
+        },
         (type, data) => {
-          if (type === "meta") setNotice("故事生成 Skill 正在续写…");
+          if (type === "meta") {
+            const metadata = data as { mode?: string };
+            setNotice(
+              metadata.mode === "MULTI_AGENT"
+                ? "导演 Agent 已分配本轮角色，角色 Agent 正在提案并接受连续性检查…"
+                : "故事生成 Skill 正在续写…",
+            );
+          }
           if (type === "chunk") {
             const chunk = (data as { content: string }).content;
             setTurns((items) => {
@@ -312,7 +416,7 @@ export function StoryRoom({ id }: { id: string }) {
     setImageBusy(true);
     setNotice(
       story?.character.type === "NON_ORIGINAL"
-        ? "正在联网检索人物形象参考并提炼角色外观要点，然后生成情景图……"
+        ? "系统正在自动检索同时匹配角色名与作品名的原作设定，并建立可复用的固定外观档案……"
         : "正在根据角色设定和故事选段生成情景图……",
     );
     try {
@@ -359,6 +463,107 @@ export function StoryRoom({ id }: { id: string }) {
             恢复并继续故事
           </button>
         </div>
+      )}
+      {story && (
+        <details className="panel compact-panel">
+          <summary>出场角色（{story.participants.length}）</summary>
+          <p>
+            自动模式由导演 Agent
+            选择本轮角色；暂停角色不会参与后续生成，但既有正文不会删除。
+          </p>
+          <section className="list">
+            {story.participants.map((participant) => (
+              <article className="feature-card" key={participant.id}>
+                <span className="badge">
+                  {participant.role === "PRIMARY" ? "主角" : "配角"} ·{" "}
+                  {participant.status === "ACTIVE" ? "参与中" : "已暂停"}
+                </span>
+                <h3>{participant.character.name}</h3>
+                <small>
+                  {participant.modelConfig
+                    ? `专用模型：${participant.modelConfig.name}`
+                    : "使用故事生文模型"}
+                </small>
+                <div className="button-row">
+                  {participant.role !== "PRIMARY" && (
+                    <button
+                      className="small"
+                      type="button"
+                      onClick={() =>
+                        void updateParticipant(participant, { role: "PRIMARY" })
+                      }
+                    >
+                      设为主角
+                    </button>
+                  )}
+                  <button
+                    className="small button-link secondary"
+                    type="button"
+                    onClick={() =>
+                      void updateParticipant(participant, {
+                        status:
+                          participant.status === "ACTIVE" ? "PAUSED" : "ACTIVE",
+                      })
+                    }
+                  >
+                    {participant.status === "ACTIVE" ? "暂停出场" : "恢复出场"}
+                  </button>
+                  {story.participants.length > 1 && (
+                    <button
+                      className="small danger"
+                      type="button"
+                      onClick={() => void removeParticipant(participant)}
+                    >
+                      移出故事
+                    </button>
+                  )}
+                </div>
+              </article>
+            ))}
+          </section>
+          {characters.some(
+            (character) =>
+              !story.participants.some(
+                (participant) => participant.character.id === character.id,
+              ),
+          ) && (
+            <form className="form-stack" onSubmit={addParticipant}>
+              <label>
+                添加已有角色
+                <select name="characterId" required defaultValue="">
+                  <option value="" disabled>
+                    请选择角色
+                  </option>
+                  {characters
+                    .filter(
+                      (character) =>
+                        !story.participants.some(
+                          (participant) =>
+                            participant.character.id === character.id,
+                        ),
+                    )
+                    .map((character) => (
+                      <option key={character.id} value={character.id}>
+                        {character.name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label>
+                角色专用生文模型（可选）
+                <select name="modelConfigId" defaultValue="">
+                  <option value="">使用故事生文模型</option>
+                  {textModels.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.name} · {model.modelName}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button>加入故事</button>
+            </form>
+          )}
+        </details>
       )}
       {story && (
         <details className="panel compact-panel">
@@ -526,9 +731,7 @@ export function StoryRoom({ id }: { id: string }) {
         <section className="panel wide-panel form-stack">
           <h2>故事选段生图</h2>
           <p>
-            {story?.character.type === "NON_ORIGINAL"
-              ? "非原创角色会联网搜索人物立绘或设定图。参考图只用于锁定人物样貌，不会继承其中的场景；若没有找到，将自动把人物设定、背景和来源作品交给生图模型。"
-              : "原创角色会严格依据角色卡中的物种、外貌和服饰设定生成。"}
+            系统只识别选中文本中已有角色卡且实际在场的人物，人数与姓名每次动态确定；没有角色卡的人物暂时忽略。非原创角色会自动联网检索匹配的原作资料并建立稳定外观档案；已有核验参考特征只会转成文字约束，图片本身不会传给故事生文或生图模型。
           </p>
           <label>
             正文选段
@@ -628,6 +831,57 @@ export function StoryRoom({ id }: { id: string }) {
             {String(evaluation.plotLogic ?? "-")}
           </small>
         )}
+        {story &&
+          story.participants.filter((item) => item.status === "ACTIVE").length >
+            1 && (
+            <div className="form-stack">
+              <label>
+                多角色编排方式
+                <select
+                  value={generationMode}
+                  onChange={(event) =>
+                    setGenerationMode(event.target.value as "AUTO" | "MANUAL")
+                  }
+                  disabled={generating}
+                >
+                  <option value="AUTO">自动导演（推荐）</option>
+                  <option value="MANUAL">手动指定本轮角色</option>
+                </select>
+              </label>
+              {generationMode === "MANUAL" && (
+                <fieldset>
+                  <legend>本轮允许发言的角色</legend>
+                  <div className="button-row">
+                    {story.participants
+                      .filter((participant) => participant.status === "ACTIVE")
+                      .map((participant) => (
+                        <label className="inline-check" key={participant.id}>
+                          <input
+                            type="checkbox"
+                            checked={requestedParticipantIds.includes(
+                              participant.id,
+                            )}
+                            onChange={(event) =>
+                              setRequestedParticipantIds((current) =>
+                                event.target.checked
+                                  ? [...new Set([...current, participant.id])]
+                                  : current.filter(
+                                      (item) => item !== participant.id,
+                                    ),
+                              )
+                            }
+                          />
+                          {participant.character.name}
+                        </label>
+                      ))}
+                  </div>
+                  {!requestedParticipantIds.length && (
+                    <small>未勾选角色时，导演 Agent 将自动选择。</small>
+                  )}
+                </fieldset>
+              )}
+            </div>
+          )}
         <form onSubmit={submit}>
           <textarea
             name="instruction"

@@ -73,6 +73,7 @@ async function processJob(job: MemoryJob) {
       characterId: job.characterId,
       content: summary,
       status: "ACTIVE",
+      invalidatedAt: null,
     },
   });
   if (duplicate) return;

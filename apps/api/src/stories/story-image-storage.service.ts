@@ -21,7 +21,28 @@ export class StoryImageStorageService {
   }
 
   async remove(fileName: string) {
-    await unlink(this.safePath(fileName)).catch(() => undefined);
+    const path = this.safePath(fileName);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await unlink(path);
+        return;
+      } catch (error) {
+        if (this.errorCode(error) === 'ENOENT') {
+          return;
+        }
+        lastError = error;
+      }
+    }
+    throw lastError;
+  }
+
+  private errorCode(error: unknown) {
+    if (!error || typeof error !== 'object' || !('code' in error)) {
+      return undefined;
+    }
+    const value = (error as { code?: unknown }).code;
+    return typeof value === 'string' ? value : undefined;
   }
 
   private safePath(fileName: string) {
