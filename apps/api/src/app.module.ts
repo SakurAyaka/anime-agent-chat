@@ -16,6 +16,7 @@ import { EvaluationsModule } from './evaluations/evaluations.module';
 import { AgentsModule } from './agents/agents.module';
 import { StoriesModule } from './stories/stories.module';
 import { VisionModule } from './vision/vision.module';
+import { GroupChatsModule } from './group-chats/group-chats.module';
 
 @Module({
   imports: [
@@ -37,6 +38,7 @@ import { VisionModule } from './vision/vision.module';
     AgentsModule,
     StoriesModule,
     VisionModule,
+    GroupChatsModule,
   ],
   controllers: [AppController],
   providers: [],

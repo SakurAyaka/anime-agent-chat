@@ -137,6 +137,12 @@ export const storyParticipantStatusSchema = z.enum([
   "PAUSED",
   "LEFT",
 ]);
+export const storyKindSchema = z.enum(["STORY", "GROUP_CHAT"]);
+export const speakerPolicySchema = z.enum([
+  "USER_SELECTED",
+  "ROUTER_SELECTED",
+  "ROUND_ROBIN",
+]);
 export const storyParticipantInputSchema = z.object({
   characterId: z.string().cuid(),
   modelConfigId: z.string().cuid().optional(),
@@ -184,6 +190,7 @@ export const storyUpdateSchema = z.object({
   worldSetting: z.string().trim().max(5000).nullable().optional(),
   style: z.string().trim().max(500).nullable().optional(),
   status: z.enum(["ACTIVE", "ARCHIVED"]).optional(),
+  speakerPolicy: speakerPolicySchema.optional(),
 });
 export const storyGenerateSchema = z
   .object({
@@ -227,6 +234,64 @@ export const storyLoreEntryCreateSchema = z.object({
 export const storyLoreEntryUpdateSchema = storyLoreEntryCreateSchema.partial();
 export const storyRollbackSchema = z.object({
   inclusive: z.boolean().default(false),
+});
+
+export const storyChapterCreateSchema = z.object({
+  title: z.string().trim().min(1).max(160),
+  summary: z.string().trim().max(5000).optional(),
+});
+export const storyChapterUpdateSchema = z.object({
+  title: z.string().trim().min(1).max(160).optional(),
+  summary: z.string().trim().max(5000).nullable().optional(),
+  status: z.enum(["ACTIVE", "COMPLETED", "ARCHIVED"]).optional(),
+});
+export const storySceneCreateSchema = z.object({
+  chapterId: z.string().cuid().optional(),
+  title: z.string().trim().min(1).max(160),
+  location: z.string().trim().max(300).optional(),
+  timeLabel: z.string().trim().max(300).optional(),
+  participants: z.array(z.string().cuid()).max(8).default([]),
+  state: z.record(z.string(), z.unknown()).default({}),
+});
+export const storySceneUpdateSchema = z.object({
+  chapterId: z.string().cuid().nullable().optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  location: z.string().trim().max(300).nullable().optional(),
+  timeLabel: z.string().trim().max(300).nullable().optional(),
+  participants: z.array(z.string().cuid()).max(8).optional(),
+  state: z.record(z.string(), z.unknown()).optional(),
+  status: z.enum(["ACTIVE", "COMPLETED", "ARCHIVED"]).optional(),
+});
+export const storyPlotThreadCreateSchema = z.object({
+  sceneId: z.string().cuid().optional(),
+  title: z.string().trim().min(1).max(160),
+  description: z.string().trim().min(1).max(5000),
+  priority: z.number().int().min(-100).max(100).default(0),
+});
+export const storyPlotThreadUpdateSchema = z.object({
+  sceneId: z.string().cuid().nullable().optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  description: z.string().trim().min(1).max(5000).optional(),
+  priority: z.number().int().min(-100).max(100).optional(),
+  status: z.enum(["OPEN", "PAUSED", "RESOLVED", "ABANDONED"]).optional(),
+  resolution: z.string().trim().max(5000).nullable().optional(),
+});
+export const storyBranchCreateSchema = z.object({
+  turnId: z.string().cuid().optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  branchLabel: z.string().trim().min(1).max(160).optional(),
+});
+
+export const groupChatCreateSchema = z.object({
+  participants: z.array(storyParticipantInputSchema).min(2).max(8),
+  modelConfigId: z.string().cuid(),
+  title: z.string().trim().min(1).max(120).optional(),
+  worldSetting: z.string().trim().max(5000).optional(),
+  speakerPolicy: speakerPolicySchema.default("ROUTER_SELECTED"),
+});
+export const groupChatMessageSchema = z.object({
+  content: z.string().trim().min(1).max(12000),
+  requestedParticipantIds: z.array(z.string().cuid()).max(4).default([]),
 });
 
 export const storyFactScopeSchema = z.enum(["GLOBAL", "PARTICIPANT", "SCENE"]);

@@ -108,6 +108,31 @@ export const consistencyEvaluationSkill: AgentSkill<
   parse: (content) => parseJson<EvaluationResult>(content),
 };
 
+export const responseRepairSkill: AgentSkill<
+  {
+    contextSnapshot: unknown;
+    userInput: string;
+    response: string;
+    evaluation: EvaluationResult;
+  },
+  string
+> = {
+  id: 'response-repair',
+  version: '1.0.0',
+  stage: 'GENERATION',
+  description: '只修复一致性评估指出的问题，不自由扩写或改变用户目标。',
+  mode: 'STRUCTURED',
+  buildMessages: (input) => [
+    {
+      role: 'system',
+      content:
+        '你是角色回复修复Skill。只能修复evaluation中明确指出的身份、性格、语言风格、知识边界或上下文问题；不得增加新剧情、不得解释修复过程。仅输出JSON：{"content":"修复后的角色回复"}。',
+    },
+    { role: 'user', content: JSON.stringify(input) },
+  ],
+  parse: (content) => parseJson<{ content: string }>(content).content,
+};
+
 export interface StoryPlanResult {
   sceneGoal: string;
   conflict: string;
@@ -209,6 +234,33 @@ export const storyEvaluationSkill: AgentSkill<
     { role: 'user', content: JSON.stringify(input) },
   ],
   parse: (content) => parseJson<StoryEvaluationResult>(content),
+};
+
+export const storyRepairSkill: AgentSkill<
+  {
+    characterManifests: unknown[];
+    premise: string;
+    recentStory: string;
+    instruction: string;
+    response: string;
+    evaluation: StoryEvaluationResult;
+  },
+  string
+> = {
+  id: 'story-repair',
+  version: '1.0.0',
+  stage: 'GENERATION',
+  description: '根据评估证据局部修复故事正文，保持原场景结构和篇幅。',
+  mode: 'STRUCTURED',
+  buildMessages: (input) => [
+    {
+      role: 'system',
+      content:
+        '你是故事局部修复Skill。只修复evaluation中指出的OOC、剧情冲突、知识越界和明显语病；保持原事件顺序、人物数量、叙事视角和大致篇幅，不得自由重写。仅输出JSON：{"content":"修复后的完整正文"}。',
+    },
+    { role: 'user', content: JSON.stringify(input) },
+  ],
+  parse: (content) => parseJson<{ content: string }>(content).content,
 };
 
 export interface StorySummaryResult {
@@ -608,6 +660,14 @@ export interface ContinuityCheckResult {
   repairs: string[];
 }
 
+export interface GroupChatSynthesisResult {
+  messages: Array<{
+    participantId: string;
+    type: 'DIALOGUE' | 'ACTION';
+    content: string;
+  }>;
+}
+
 export interface StoryFactProjectionResult {
   facts: Array<{
     scope: 'GLOBAL' | 'PARTICIPANT' | 'SCENE';
@@ -721,6 +781,31 @@ export const narratorSynthesisSkill: AgentSkill<
   ],
 };
 
+export const groupChatSynthesisSkill: AgentSkill<
+  {
+    userInput: string;
+    participants: unknown[];
+    proposals: CharacterProposalResult[];
+    continuity: ContinuityCheckResult;
+  },
+  GroupChatSynthesisResult
+> = {
+  id: 'group-chat-synthesis',
+  version: '1.0.0',
+  stage: 'GENERATION',
+  description: '把独立角色提案整理为带明确speakerId的群聊消息数组。',
+  mode: 'STRUCTURED',
+  buildMessages: (input) => [
+    {
+      role: 'system',
+      content:
+        '你是多角色群聊合成Skill。必须应用continuity.repairs，只允许proposals中出现的participantId发言，不得替用户发言，不得混淆角色身份。只输出JSON：{"messages":[{"participantId":"","type":"DIALOGUE","content":""}]}。type只能是DIALOGUE或ACTION。',
+    },
+    { role: 'user', content: JSON.stringify(input) },
+  ],
+  parse: (content) => parseJson<GroupChatSynthesisResult>(content),
+};
+
 export const storyFactProjectionSkill: AgentSkill<
   {
     participants: unknown[];
@@ -762,10 +847,12 @@ export const skillRegistry = new Map(
     intentAnalysisSkill,
     characterResponseSkill,
     consistencyEvaluationSkill,
+    responseRepairSkill,
     memoryExtractionSkill,
     storyPlanningSkill,
     storyGenerationSkill,
     storyEvaluationSkill,
+    storyRepairSkill,
     storySummarySkill,
     storyImagePromptSkill,
     storyImageSceneCharacterSkill,
@@ -777,6 +864,7 @@ export const skillRegistry = new Map(
     characterProposalSkill,
     multiAgentContinuitySkill,
     narratorSynthesisSkill,
+    groupChatSynthesisSkill,
     storyFactProjectionSkill,
     characterAppearanceKeyPointsSkill,
     imageToTextPassThroughSkill,

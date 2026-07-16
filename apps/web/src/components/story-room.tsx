@@ -4,6 +4,12 @@ import Link from "next/link";
 import Image from "next/image";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { API_URL, api, streamApi } from "@/lib/api";
+import {
+  StoryStructurePanel,
+  type StoryChapterView,
+  type StoryPlotThreadView,
+  type StorySceneView,
+} from "@/components/story-structure-panel";
 
 interface Turn {
   id: string;
@@ -40,6 +46,17 @@ interface StoryImage {
   createdAt: string;
   modelConfig: { name: string; modelName: string };
 }
+interface ImageTask {
+  id: string;
+  status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
+  progress: number;
+  attempt: number;
+  maxAttempts: number;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  resultImageId?: string | null;
+  createdAt: string;
+}
 interface LoreEntry {
   id: string;
   name: string;
@@ -63,6 +80,18 @@ interface Story {
   turns: Turn[];
   loreEntries: LoreEntry[];
   images: StoryImage[];
+  imageTasks: ImageTask[];
+  chapters: StoryChapterView[];
+  scenes: StorySceneView[];
+  plotThreads: StoryPlotThreadView[];
+  snapshots: Array<{ id: string; name: string; createdAt: string }>;
+  parentStory?: { id: string; title: string } | null;
+  branches: Array<{
+    id: string;
+    title: string;
+    branchLabel?: string | null;
+    createdAt: string;
+  }>;
 }
 
 export function StoryRoom({ id }: { id: string }) {
@@ -124,6 +153,14 @@ export function StoryRoom({ id }: { id: string }) {
     const timer = window.setTimeout(() => void load(), 0);
     return () => window.clearTimeout(timer);
   }, [load]);
+  useEffect(() => {
+    const hasActiveTask = story?.imageTasks.some(
+      (task) => task.status === "PENDING" || task.status === "RUNNING",
+    );
+    if (!hasActiveTask) return;
+    const timer = window.setInterval(() => void load(), 1500);
+    return () => window.clearInterval(timer);
+  }, [load, story?.imageTasks]);
 
   async function saveSettings(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -376,6 +413,24 @@ export function StoryRoom({ id }: { id: string }) {
             setEvaluation(data as Record<string, unknown>);
             setNotice("故事评估 Skill 已检查角色一致性、情节逻辑和连续性。");
           }
+          if (type === "repair") {
+            const content = (data as { content: string }).content;
+            setTurns((items) => {
+              if (regenerate) {
+                return items.map((turn, index) =>
+                  index === items.length - 1 && turn.role === "NARRATOR"
+                    ? { ...turn, content }
+                    : turn,
+                );
+              }
+              return items.map((turn) =>
+                turn.id === placeholderId ? { ...turn, content } : turn,
+              );
+            });
+            setNotice(
+              "质量门槛未通过，Repair Agent 已完成一次修复并重新评估。",
+            );
+          }
         },
       );
       await load();
@@ -420,7 +475,7 @@ export function StoryRoom({ id }: { id: string }) {
         : "正在根据角色设定和故事选段生成情景图……",
     );
     try {
-      await api("/stories/" + id + "/images", {
+      await api<ImageTask>("/stories/" + id + "/images", {
         method: "POST",
         body: JSON.stringify({
           turnId: imageTurn.id,
@@ -433,12 +488,56 @@ export function StoryRoom({ id }: { id: string }) {
       setImageTurn(null);
       setImageExcerpt("");
       setImageInstruction("");
-      setNotice("故事情景图已生成并保存。");
+      setNotice("图片任务已进入后台队列；你可以继续编辑故事或离开页面。");
       await load();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "故事生图失败");
     } finally {
       setImageBusy(false);
+    }
+  }
+
+  async function cancelImageTask(task: ImageTask) {
+    try {
+      await api(`/stories/${id}/image-tasks/${task.id}/cancel`, {
+        method: "POST",
+      });
+      setNotice("已请求取消图片任务。运行中的供应商请求可能需要稍后停止。");
+      await load();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "取消任务失败");
+    }
+  }
+
+  async function retryImageTask(task: ImageTask) {
+    try {
+      await api(`/stories/${id}/image-tasks/${task.id}/retry`, {
+        method: "POST",
+      });
+      setNotice("图片任务已重新排队。 ");
+      await load();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "重试任务失败");
+    }
+  }
+
+  async function createBranch(turn: Turn) {
+    const branchLabel = window
+      .prompt("分支名称", `从当前段落开始的分支`)
+      ?.trim();
+    if (!branchLabel) return;
+    try {
+      const branch = await api<{ id: string }>(`/stories/${id}/branches`, {
+        method: "POST",
+        body: JSON.stringify({
+          turnId: turn.id,
+          branchLabel,
+          title: `${story?.title ?? "故事"} · ${branchLabel}`,
+        }),
+      });
+      window.location.assign(`/stories/${branch.id}`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "创建分支失败");
     }
   }
 
@@ -670,6 +769,13 @@ export function StoryRoom({ id }: { id: string }) {
           </section>
         </details>
       )}
+      {story && (
+        <StoryStructurePanel
+          story={story}
+          onChanged={load}
+          onNotice={setNotice}
+        />
+      )}
       <section className="story-flow">
         {!turns.length && story && (
           <article className="story-premise">
@@ -705,6 +811,13 @@ export function StoryRoom({ id }: { id: string }) {
                   onClick={() => void rollbackTo(turn)}
                 >
                   回退至此
+                </button>
+                <button
+                  className="small button-link secondary"
+                  type="button"
+                  onClick={() => void createBranch(turn)}
+                >
+                  从此创建分支
                 </button>
                 {turn.role === "NARRATOR" && (
                   <button
@@ -783,6 +896,55 @@ export function StoryRoom({ id }: { id: string }) {
             </button>
           </div>
           {!imageModels.length && <small>请先在模型配置中添加生图模型。</small>}
+        </section>
+      )}
+      {!!story?.imageTasks.length && (
+        <section className="panel wide-panel">
+          <h2>图片任务</h2>
+          <p>
+            后台任务会在服务重启后自动恢复；失败任务可在重试上限内再次排队。
+          </p>
+          <section className="list">
+            {story.imageTasks.map((task) => (
+              <article className="feature-card" key={task.id}>
+                <span className="badge">
+                  {task.status} · {task.progress}%
+                </span>
+                <h3>情景图任务</h3>
+                <small>
+                  第 {task.attempt}/{task.maxAttempts} 次尝试
+                  {task.errorCode ? ` · ${task.errorCode}` : ""}
+                </small>
+                {task.errorMessage && (
+                  <p className="error">{task.errorMessage}</p>
+                )}
+                <div className="button-row">
+                  {(task.status === "PENDING" || task.status === "RUNNING") && (
+                    <button
+                      className="small danger"
+                      type="button"
+                      onClick={() => void cancelImageTask(task)}
+                    >
+                      取消任务
+                    </button>
+                  )}
+                  {task.status === "FAILED" &&
+                    task.attempt < task.maxAttempts && (
+                      <button
+                        className="small"
+                        type="button"
+                        onClick={() => void retryImageTask(task)}
+                      >
+                        重新排队
+                      </button>
+                    )}
+                  {task.status === "SUCCEEDED" && (
+                    <small>图片已保存到故事插图。</small>
+                  )}
+                </div>
+              </article>
+            ))}
+          </section>
         </section>
       )}
       {!!story?.images.length && (

@@ -15,6 +15,7 @@ import { MemoriesService } from '../memories/memories.service';
 import {
   characterResponseSkill,
   consistencyEvaluationSkill,
+  responseRepairSkill,
   intentAnalysisSkill,
   type EvaluationResult,
   type IntentResult,
@@ -22,7 +23,7 @@ import {
 import { ContextBuilderService } from './context-builder.service';
 
 export interface StreamEvent {
-  type: 'meta' | 'chunk' | 'evaluation' | 'done' | 'error';
+  type: 'meta' | 'chunk' | 'repair' | 'evaluation' | 'done' | 'error';
   data: unknown;
 }
 
@@ -312,6 +313,10 @@ export class ConversationsService {
       await this.usage(ownerId, runtime.id, 'GENERATION', generation, true);
 
       let evaluation: EvaluationResult | { unavailable: true };
+      let finalContent = generation.content;
+      let repaired = false;
+      let repairInputTokens = 0;
+      let repairOutputTokens = 0;
       try {
         const evaluationMessages = consistencyEvaluationSkill.buildMessages({
           contextSnapshot: context.snapshot,
@@ -353,23 +358,112 @@ export class ConversationsService {
           },
         });
       }
+
+      if (this.needsRepair(evaluation)) {
+        try {
+          const repairMessages = responseRepairSkill.buildMessages({
+            contextSnapshot: context.snapshot,
+            userInput: data.content,
+            response: generation.content,
+            evaluation,
+          });
+          const repairCall = await this.provider.complete(
+            runtime,
+            repairMessages,
+            { maxTokens: 1600, temperature: 0.2 },
+          );
+          const candidate = responseRepairSkill.parse!(repairCall.content);
+          if (candidate.trim()) {
+            finalContent = candidate.trim();
+            repaired = true;
+            repairInputTokens += repairCall.inputTokens;
+            repairOutputTokens += repairCall.outputTokens;
+            await this.trace(
+              created.run.id,
+              'GENERATION',
+              repairMessages,
+              { content: finalContent, repair: true },
+              repairCall,
+              true,
+            );
+            await this.usage(
+              ownerId,
+              runtime.id,
+              'GENERATION',
+              repairCall,
+              true,
+            );
+
+            const confirmMessages = consistencyEvaluationSkill.buildMessages({
+              contextSnapshot: context.snapshot,
+              userInput: data.content,
+              response: finalContent,
+            });
+            const confirmCall = await this.provider.complete(
+              runtime,
+              confirmMessages,
+              { maxTokens: 500, temperature: 0 },
+            );
+            evaluation = consistencyEvaluationSkill.parse!(confirmCall.content);
+            repairInputTokens += confirmCall.inputTokens;
+            repairOutputTokens += confirmCall.outputTokens;
+            await this.trace(
+              created.run.id,
+              'EVALUATION',
+              confirmMessages,
+              { ...evaluation, confirmationAfterRepair: true },
+              confirmCall,
+              true,
+            );
+            await this.usage(
+              ownerId,
+              runtime.id,
+              'EVALUATION',
+              confirmCall,
+              true,
+            );
+            emit({
+              type: 'repair',
+              data: { content: finalContent, repaired: true },
+            });
+          }
+        } catch (error) {
+          await this.prisma.agentTrace.create({
+            data: {
+              generationRunId: created.run.id,
+              stage: 'GENERATION',
+              inputSnapshot: this.json({ skill: responseRepairSkill.id }),
+              outputSnapshot: this.json({ keptOriginal: true }),
+              success: false,
+              latencyMs: 0,
+              errorCode: this.errorCode(error),
+            },
+          });
+        }
+      }
       emit({ type: 'evaluation', data: evaluation });
 
       await this.prisma.$transaction([
         this.prisma.message.update({
           where: { id: created.assistantMessage.id },
           data: {
-            content: generation.content,
+            content: finalContent,
             status: 'COMPLETED',
-            metadata: this.json({ evaluation }),
+            metadata: this.json({ evaluation, repaired }),
           },
         }),
         this.prisma.generationRun.update({
           where: { id: created.run.id },
           data: {
             status: 'COMPLETED',
-            inputTokens: intentCall.inputTokens + generation.inputTokens,
-            outputTokens: intentCall.outputTokens + generation.outputTokens,
+            inputTokens:
+              intentCall.inputTokens +
+              generation.inputTokens +
+              repairInputTokens,
+            outputTokens:
+              intentCall.outputTokens +
+              generation.outputTokens +
+              repairOutputTokens,
             latencyMs: Date.now() - started,
             completedAt: new Date(),
           },
@@ -427,6 +521,17 @@ export class ConversationsService {
     });
     if (!conversation) throw this.notFound();
     return conversation;
+  }
+
+  private needsRepair(
+    evaluation: EvaluationResult | { unavailable: true },
+  ): evaluation is EvaluationResult {
+    return (
+      'overall' in evaluation &&
+      (evaluation.overall < 85 ||
+        evaluation.personaConsistency < 90 ||
+        evaluation.violations.length > 0)
+    );
   }
 
   private async assertDailyBudget(ownerId: string) {

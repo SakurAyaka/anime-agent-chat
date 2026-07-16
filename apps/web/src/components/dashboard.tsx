@@ -58,7 +58,11 @@ export function Dashboard() {
         </Link>
         <Link className="feature-card" href="/stories">
           <h2>故事工坊</h2>
-          <p>设定世界与角色，使用三 Skill 分回合续写、编辑和重生成故事。</p>
+          <p>按章节、场景和剧情线推进故事，可从任意段落创建独立分支。</p>
+        </Link>
+        <Link className="feature-card" href="/group-chats">
+          <h2>多角色群聊</h2>
+          <p>多个角色 Agent 独立思考，由导演选择、轮询或手动指定发言者。</p>
         </Link>
         <Link className="feature-card" href="/vision">
           <h2>看图写话</h2>

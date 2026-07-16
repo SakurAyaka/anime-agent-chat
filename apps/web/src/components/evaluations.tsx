@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { api } from "@/lib/api";
 
 interface Character {
@@ -57,6 +58,8 @@ function split(value: FormDataEntryValue | null) {
 }
 
 export function Evaluations() {
+  const router = useRouter();
+  const [authorized, setAuthorized] = useState(false);
   const [characters, setCharacters] = useState<Character[]>([]);
   const [models, setModels] = useState<Model[]>([]);
   const [items, setItems] = useState<EvaluationCase[]>([]);
@@ -68,13 +71,19 @@ export function Evaluations() {
     [],
   );
   useEffect(() => {
-    Promise.all([
-      api<Character[]>("/characters"),
-      api<Model[]>("/model-configs"),
-      load(),
-      api<StoryQuality>("/evaluations/stories"),
-    ])
-      .then(([characterItems, modelItems, , quality]) => {
+    api<{ user: { role: string } }>("/auth/me")
+      .then(async ({ user }) => {
+        if (user.role !== "ADMIN") {
+          router.replace("/dashboard");
+          return;
+        }
+        setAuthorized(true);
+        const [characterItems, modelItems, , quality] = await Promise.all([
+          api<Character[]>("/characters"),
+          api<Model[]>("/model-configs"),
+          load(),
+          api<StoryQuality>("/evaluations/stories"),
+        ]);
         setCharacters(characterItems);
         setModels(
           modelItems.filter(
@@ -83,8 +92,16 @@ export function Evaluations() {
         );
         setStoryQuality(quality);
       })
-      .catch((error: Error) => setMessage(error.message));
-  }, [load]);
+      .catch(() => router.replace("/login"));
+  }, [load, router]);
+
+  if (!authorized) {
+    return (
+      <main className="app-shell">
+        <p>正在验证管理员权限…</p>
+      </main>
+    );
+  }
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

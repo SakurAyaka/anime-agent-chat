@@ -12,6 +12,13 @@ import {
   storyRollbackSchema,
   storyTurnUpdateSchema,
   storyUpdateSchema,
+  storyBranchCreateSchema,
+  storyChapterCreateSchema,
+  storyChapterUpdateSchema,
+  storySceneCreateSchema,
+  storySceneUpdateSchema,
+  storyPlotThreadCreateSchema,
+  storyPlotThreadUpdateSchema,
 } from '@anime-agent/api-contracts';
 import { Prisma } from '@prisma/client';
 import {
@@ -21,6 +28,7 @@ import {
   narratorSynthesisSkill,
   storyFactProjectionSkill,
   storyEvaluationSkill,
+  storyRepairSkill,
   storyGenerationSkill,
   storyPlanningSkill,
   storySummarySkill,
@@ -43,11 +51,18 @@ import { RedisService } from '../redis/redis.service';
 import { StoryImageStorageService } from './story-image-storage.service';
 
 export interface StoryStreamEvent {
-  type: 'meta' | 'chunk' | 'evaluation' | 'done' | 'error';
+  type: 'meta' | 'chunk' | 'repair' | 'evaluation' | 'done' | 'error';
   data: unknown;
 }
 
 type RuntimeConfig = ProviderConfig & { id: string };
+type StoryPipeline = {
+  plan: unknown;
+  generated: ProviderResult;
+  evaluation: StoryEvaluationResult;
+  inputTokens: number;
+  outputTokens: number;
+};
 
 @Injectable()
 export class StoriesService {
@@ -61,7 +76,7 @@ export class StoriesService {
 
   list(ownerId: string) {
     return this.prisma.story.findMany({
-      where: { ownerId },
+      where: { ownerId, kind: 'STORY' },
       include: {
         character: { select: { id: true, name: true, type: true } },
         modelConfig: { select: { id: true, name: true, modelName: true } },
@@ -154,6 +169,23 @@ export class StoriesService {
           knowledgePolicy: this.json(item.input.knowledgePolicy),
         })),
       });
+      const createdParticipants = await transaction.storyParticipant.findMany({
+        where: { storyId: created.id },
+        select: { id: true },
+      });
+      const chapter = await transaction.storyChapter.create({
+        data: { storyId: created.id, title: '第一章', order: 1 },
+      });
+      await transaction.storyScene.create({
+        data: {
+          storyId: created.id,
+          chapterId: chapter.id,
+          title: '开场',
+          order: 1,
+          participants: createdParticipants.map((item) => item.id),
+          state: this.json({}),
+        },
+      });
       return created;
     });
     return this.get(ownerId, story.id);
@@ -161,7 +193,7 @@ export class StoriesService {
 
   async get(ownerId: string, id: string) {
     const story = await this.prisma.story.findFirst({
-      where: { id, ownerId },
+      where: { id, ownerId, kind: 'STORY' },
       include: {
         character: true,
         characterVersion: true,
@@ -198,6 +230,26 @@ export class StoriesService {
             },
           },
         },
+        imageTasks: {
+          orderBy: { createdAt: 'desc' },
+          take: 50,
+          include: { resultImage: true },
+        },
+        chapters: { orderBy: { order: 'asc' } },
+        scenes: { orderBy: { order: 'asc' } },
+        plotThreads: {
+          orderBy: [
+            { status: 'asc' },
+            { priority: 'desc' },
+            { createdAt: 'asc' },
+          ],
+        },
+        snapshots: { orderBy: { createdAt: 'desc' }, take: 20 },
+        parentStory: { select: { id: true, title: true } },
+        branches: {
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, title: true, branchLabel: true, createdAt: true },
+        },
         generationRuns: {
           orderBy: { startedAt: 'desc' },
           take: 10,
@@ -221,6 +273,413 @@ export class StoriesService {
     const data = parseInput(storyUpdateSchema, input);
     await this.owned(ownerId, id);
     return this.prisma.story.update({ where: { id }, data });
+  }
+
+  async createChapter(ownerId: string, storyId: string, input: unknown) {
+    const data = parseInput(storyChapterCreateSchema, input);
+    await this.owned(ownerId, storyId);
+    const aggregate = await this.prisma.storyChapter.aggregate({
+      where: { storyId },
+      _max: { order: true },
+    });
+    return this.prisma.$transaction(async (transaction) => {
+      await transaction.storyChapter.updateMany({
+        where: { storyId, status: 'ACTIVE' },
+        data: { status: 'COMPLETED' },
+      });
+      return transaction.storyChapter.create({
+        data: {
+          storyId,
+          title: data.title,
+          summary: data.summary,
+          order: (aggregate._max.order ?? 0) + 1,
+        },
+      });
+    });
+  }
+
+  async updateChapter(
+    ownerId: string,
+    storyId: string,
+    chapterId: string,
+    input: unknown,
+  ) {
+    const data = parseInput(storyChapterUpdateSchema, input);
+    await this.ownedChapter(ownerId, storyId, chapterId);
+    return this.prisma.$transaction(async (transaction) => {
+      if (data.status === 'ACTIVE') {
+        await transaction.storyChapter.updateMany({
+          where: { storyId, id: { not: chapterId }, status: 'ACTIVE' },
+          data: { status: 'COMPLETED' },
+        });
+      }
+      return transaction.storyChapter.update({
+        where: { id: chapterId },
+        data,
+      });
+    });
+  }
+
+  async removeChapter(ownerId: string, storyId: string, chapterId: string) {
+    await this.ownedChapter(ownerId, storyId, chapterId);
+    await this.prisma.storyChapter.delete({ where: { id: chapterId } });
+  }
+
+  async createScene(ownerId: string, storyId: string, input: unknown) {
+    const data = parseInput(storySceneCreateSchema, input);
+    await this.owned(ownerId, storyId);
+    if (data.chapterId)
+      await this.ownedChapter(ownerId, storyId, data.chapterId);
+    await this.assertParticipantIds(storyId, data.participants);
+    const aggregate = await this.prisma.storyScene.aggregate({
+      where: { storyId },
+      _max: { order: true },
+    });
+    return this.prisma.$transaction(async (transaction) => {
+      await transaction.storyScene.updateMany({
+        where: { storyId, status: 'ACTIVE' },
+        data: { status: 'COMPLETED' },
+      });
+      return transaction.storyScene.create({
+        data: {
+          storyId,
+          chapterId: data.chapterId,
+          title: data.title,
+          location: data.location,
+          timeLabel: data.timeLabel,
+          participants: data.participants,
+          state: this.json(data.state),
+          order: (aggregate._max.order ?? 0) + 1,
+        },
+      });
+    });
+  }
+
+  async updateScene(
+    ownerId: string,
+    storyId: string,
+    sceneId: string,
+    input: unknown,
+  ) {
+    const data = parseInput(storySceneUpdateSchema, input);
+    await this.ownedScene(ownerId, storyId, sceneId);
+    if (data.chapterId)
+      await this.ownedChapter(ownerId, storyId, data.chapterId);
+    if (data.participants)
+      await this.assertParticipantIds(storyId, data.participants);
+    return this.prisma.$transaction(async (transaction) => {
+      if (data.status === 'ACTIVE') {
+        await transaction.storyScene.updateMany({
+          where: { storyId, id: { not: sceneId }, status: 'ACTIVE' },
+          data: { status: 'COMPLETED' },
+        });
+      }
+      return transaction.storyScene.update({
+        where: { id: sceneId },
+        data: {
+          ...data,
+          state: data.state ? this.json(data.state) : undefined,
+        },
+      });
+    });
+  }
+
+  async removeScene(ownerId: string, storyId: string, sceneId: string) {
+    await this.ownedScene(ownerId, storyId, sceneId);
+    await this.prisma.storyScene.delete({ where: { id: sceneId } });
+  }
+
+  async createPlotThread(ownerId: string, storyId: string, input: unknown) {
+    const data = parseInput(storyPlotThreadCreateSchema, input);
+    await this.owned(ownerId, storyId);
+    if (data.sceneId) await this.ownedScene(ownerId, storyId, data.sceneId);
+    return this.prisma.storyPlotThread.create({
+      data: { storyId, ...data },
+    });
+  }
+
+  async updatePlotThread(
+    ownerId: string,
+    storyId: string,
+    threadId: string,
+    input: unknown,
+  ) {
+    const data = parseInput(storyPlotThreadUpdateSchema, input);
+    await this.ownedPlotThread(ownerId, storyId, threadId);
+    if (data.sceneId) await this.ownedScene(ownerId, storyId, data.sceneId);
+    return this.prisma.storyPlotThread.update({
+      where: { id: threadId },
+      data,
+    });
+  }
+
+  async removePlotThread(ownerId: string, storyId: string, threadId: string) {
+    await this.ownedPlotThread(ownerId, storyId, threadId);
+    await this.prisma.storyPlotThread.delete({ where: { id: threadId } });
+  }
+
+  async createSnapshot(
+    ownerId: string,
+    storyId: string,
+    name: string,
+    sourceTurnId?: string,
+  ) {
+    const story = await this.get(ownerId, storyId);
+    if (sourceTurnId) await this.ownedTurn(storyId, sourceTurnId);
+    return this.prisma.storyStateSnapshot.create({
+      data: {
+        storyId,
+        sourceTurnId,
+        name: name.trim().slice(0, 160) || '故事快照',
+        state: this.json({
+          summary: story.summary,
+          chapters: story.chapters,
+          scenes: story.scenes,
+          plotThreads: story.plotThreads,
+          facts: story.facts,
+          relationships: story.relationships,
+          participants: story.participants.map((participant) => ({
+            id: participant.id,
+            characterId: participant.characterId,
+            role: participant.role,
+            status: participant.status,
+            runtimeState: participant.runtimeState,
+          })),
+        }),
+      },
+    });
+  }
+
+  async createBranch(ownerId: string, storyId: string, input: unknown) {
+    const data = parseInput(storyBranchCreateSchema, input);
+    const source = await this.get(ownerId, storyId);
+    if (source.kind !== 'STORY')
+      throw new DomainError(
+        'INVALID_STORY_KIND',
+        '群聊不能创建故事分支。',
+        409,
+      );
+    const branchPoint = data.turnId
+      ? source.turns.find((turn) => turn.id === data.turnId)
+      : source.turns.at(-1);
+    if (data.turnId && !branchPoint) throw this.notFound('分支起点不存在。');
+    const cutoff = branchPoint
+      ? source.turns.findIndex((turn) => turn.id === branchPoint.id)
+      : -1;
+    const sourceTurns = cutoff >= 0 ? source.turns.slice(0, cutoff + 1) : [];
+
+    const branchId = await this.prisma.$transaction(async (transaction) => {
+      const created = await transaction.story.create({
+        data: {
+          ownerId,
+          characterId: source.characterId,
+          characterVersionId: source.characterVersionId,
+          modelConfigId: source.modelConfigId,
+          title: data.title ?? `${source.title} · 分支`,
+          premise: source.premise,
+          worldSetting: source.worldSetting,
+          style: source.style,
+          summary: source.summary,
+          summaryTurnCount: Math.min(
+            source.summaryTurnCount,
+            sourceTurns.length,
+          ),
+          kind: 'STORY',
+          parentStoryId: source.id,
+          branchPointTurnId: branchPoint?.id,
+          branchLabel: data.branchLabel ?? '历史分支',
+        },
+      });
+
+      const chapterIds = new Map<string, string>();
+      for (const chapter of source.chapters) {
+        const copy = await transaction.storyChapter.create({
+          data: {
+            storyId: created.id,
+            title: chapter.title,
+            summary: chapter.summary,
+            order: chapter.order,
+            status: chapter.status,
+          },
+        });
+        chapterIds.set(chapter.id, copy.id);
+      }
+
+      const participantIds = new Map<string, string>();
+      for (const participant of source.participants) {
+        const copy = await transaction.storyParticipant.create({
+          data: {
+            ownerId,
+            storyId: created.id,
+            characterId: participant.characterId,
+            characterVersionId: participant.characterVersionId,
+            modelConfigId: participant.modelConfigId,
+            role: participant.role,
+            status: participant.status,
+            displayOrder: participant.displayOrder,
+            knowledgePolicy: this.json(participant.knowledgePolicy),
+            runtimeState: this.json(participant.runtimeState),
+          },
+        });
+        participantIds.set(participant.id, copy.id);
+      }
+
+      const sceneIds = new Map<string, string>();
+      for (const scene of source.scenes) {
+        const copy = await transaction.storyScene.create({
+          data: {
+            storyId: created.id,
+            chapterId: scene.chapterId
+              ? chapterIds.get(scene.chapterId)
+              : undefined,
+            title: scene.title,
+            location: scene.location,
+            timeLabel: scene.timeLabel,
+            participants: scene.participants.flatMap((participantId) => {
+              const mapped = participantIds.get(participantId);
+              return mapped ? [mapped] : [];
+            }),
+            state: this.json(scene.state),
+            order: scene.order,
+            status: scene.status,
+          },
+        });
+        sceneIds.set(scene.id, copy.id);
+      }
+
+      const loreIds = new Map<string, string>();
+      for (const entry of source.loreEntries) {
+        const copy = await transaction.storyLoreEntry.create({
+          data: {
+            storyId: created.id,
+            name: entry.name,
+            content: entry.content,
+            keywords: entry.keywords,
+            enabled: entry.enabled,
+            priority: entry.priority,
+          },
+        });
+        loreIds.set(entry.id, copy.id);
+      }
+
+      const turnIds = new Map<string, string>();
+      for (const turn of sourceTurns) {
+        const copy = await transaction.storyTurn.create({
+          data: {
+            storyId: created.id,
+            role: turn.role,
+            content: turn.content,
+            metadata: this.json(turn.metadata),
+            speakerParticipantId: turn.speakerParticipantId
+              ? participantIds.get(turn.speakerParticipantId)
+              : undefined,
+            chapterId: turn.chapterId
+              ? chapterIds.get(turn.chapterId)
+              : undefined,
+            sceneId: turn.sceneId ? sceneIds.get(turn.sceneId) : undefined,
+          },
+        });
+        turnIds.set(turn.id, copy.id);
+      }
+
+      const factIds = new Map<string, string>();
+      for (const fact of source.facts) {
+        if (fact.sourceTurnId && !turnIds.has(fact.sourceTurnId)) continue;
+        const copy = await transaction.storyFact.create({
+          data: {
+            ownerId,
+            storyId: created.id,
+            participantId: fact.participantId
+              ? participantIds.get(fact.participantId)
+              : undefined,
+            scope: fact.scope,
+            subject: fact.subject,
+            predicate: fact.predicate,
+            content: fact.content,
+            attributes: this.json(fact.attributes),
+            status: fact.status,
+            confidence: fact.confidence,
+            manual: fact.manual,
+            sourceTurnId: fact.sourceTurnId
+              ? turnIds.get(fact.sourceTurnId)
+              : undefined,
+            sourceLoreEntryId: fact.sourceLoreEntryId
+              ? loreIds.get(fact.sourceLoreEntryId)
+              : undefined,
+          },
+        });
+        factIds.set(fact.id, copy.id);
+      }
+
+      for (const participant of source.participants) {
+        const participantId = participantIds.get(participant.id)!;
+        for (const knowledge of participant.knowledge) {
+          const factId = factIds.get(knowledge.factId);
+          if (!factId) continue;
+          await transaction.storyParticipantKnowledge.create({
+            data: {
+              participantId,
+              factId,
+              state: knowledge.state,
+              confidence: knowledge.confidence,
+              learnedTurnId: knowledge.learnedTurnId
+                ? turnIds.get(knowledge.learnedTurnId)
+                : undefined,
+            },
+          });
+        }
+      }
+
+      for (const relationship of source.relationships) {
+        const from = participantIds.get(relationship.fromParticipantId);
+        const to = participantIds.get(relationship.toParticipantId);
+        if (!from || !to) continue;
+        await transaction.storyRelationship.create({
+          data: {
+            storyId: created.id,
+            fromParticipantId: from,
+            toParticipantId: to,
+            label: relationship.label,
+            state: this.json(relationship.state),
+            sourceTurnId: relationship.sourceTurnId
+              ? turnIds.get(relationship.sourceTurnId)
+              : undefined,
+            active: relationship.active,
+          },
+        });
+      }
+
+      for (const thread of source.plotThreads) {
+        await transaction.storyPlotThread.create({
+          data: {
+            storyId: created.id,
+            sceneId: thread.sceneId ? sceneIds.get(thread.sceneId) : undefined,
+            title: thread.title,
+            description: thread.description,
+            status: thread.status,
+            priority: thread.priority,
+            resolution: thread.resolution,
+          },
+        });
+      }
+
+      await transaction.storyStateSnapshot.create({
+        data: {
+          storyId: created.id,
+          name: data.branchLabel ?? '分支起点',
+          state: this.json({
+            parentStoryId: source.id,
+            branchPointTurnId: branchPoint?.id,
+            copiedTurnCount: sourceTurns.length,
+            chapterIds: [...chapterIds.values()],
+            sceneIds: [...sceneIds.values()],
+            factIds: [...factIds.values()],
+          }),
+        },
+      });
+      return created.id;
+    });
+    return this.get(ownerId, branchId);
   }
 
   async addParticipant(ownerId: string, storyId: string, input: unknown) {
@@ -272,6 +731,7 @@ export class StoriesService {
     input: unknown,
   ) {
     const data = parseInput(storyParticipantUpdateSchema, input);
+    await this.owned(ownerId, storyId);
     const participant = await this.prisma.storyParticipant.findFirst({
       where: { id: participantId, storyId, ownerId },
       include: { character: true },
@@ -323,6 +783,7 @@ export class StoriesService {
     storyId: string,
     participantId: string,
   ) {
+    await this.owned(ownerId, storyId);
     const participant = await this.prisma.storyParticipant.findFirst({
       where: { id: participantId, storyId, ownerId },
     });
@@ -400,6 +861,7 @@ export class StoriesService {
     input: unknown,
   ) {
     const data = parseInput(storyFactUpdateSchema, input);
+    await this.owned(ownerId, storyId);
     const fact = await this.prisma.storyFact.findFirst({
       where: { id: factId, storyId, ownerId },
     });
@@ -421,6 +883,7 @@ export class StoriesService {
   }
 
   async removeFact(ownerId: string, storyId: string, factId: string) {
+    await this.owned(ownerId, storyId);
     const fact = await this.prisma.storyFact.findFirst({
       where: { id: factId, storyId, ownerId },
     });
@@ -436,6 +899,7 @@ export class StoriesService {
     input: unknown,
   ) {
     const data = parseInput(participantKnowledgeUpdateSchema, input);
+    await this.owned(ownerId, storyId);
     const [participant, fact] = await Promise.all([
       this.prisma.storyParticipant.findFirst({
         where: { id: participantId, storyId, ownerId },
@@ -677,11 +1141,23 @@ export class StoriesService {
         runtime,
       );
       const context = this.buildContext(story, history, instruction, summary);
+      const activeChapter = story.chapters.find(
+        (chapter) => chapter.status === 'ACTIVE',
+      );
+      const activeScene = story.scenes.find(
+        (scene) => scene.status === 'ACTIVE',
+      );
       const created = await this.prisma.$transaction(async (tx) => {
         const inputTurn = data.regenerate
           ? previousInput
           : await tx.storyTurn.create({
-              data: { storyId: id, role: 'USER', content: instruction },
+              data: {
+                storyId: id,
+                role: 'USER',
+                content: instruction,
+                chapterId: activeChapter?.id,
+                sceneId: activeScene?.id,
+              },
             });
         const run = await tx.storyGenerationRun.create({
           data: {
@@ -714,6 +1190,7 @@ export class StoriesService {
             `${multiAgentContinuitySkill.id}@${multiAgentContinuitySkill.version}`,
             `${narratorSynthesisSkill.id}@${narratorSynthesisSkill.version}`,
             `${storyEvaluationSkill.id}@${storyEvaluationSkill.version}`,
+            `${storyRepairSkill.id}@${storyRepairSkill.version}`,
             `${storyFactProjectionSkill.id}@${storyFactProjectionSkill.version}`,
           ]
         : [
@@ -721,6 +1198,7 @@ export class StoriesService {
             `${storyPlanningSkill.id}@${storyPlanningSkill.version}`,
             `${storyGenerationSkill.id}@${storyGenerationSkill.version}`,
             `${storyEvaluationSkill.id}@${storyEvaluationSkill.version}`,
+            `${storyRepairSkill.id}@${storyRepairSkill.version}`,
           ];
       emit({
         type: 'meta',
@@ -743,7 +1221,7 @@ export class StoriesService {
         },
       });
 
-      const pipeline = multiAgent
+      let pipeline: StoryPipeline = multiAgent
         ? await this.runMultiAgentPipeline({
             ownerId,
             runId,
@@ -764,6 +1242,16 @@ export class StoriesService {
             emit,
             runId,
           });
+      pipeline = await this.repairStoryIfNeeded({
+        ownerId,
+        runId,
+        story,
+        runtime,
+        context,
+        instruction,
+        pipeline,
+        emit,
+      });
       const { plan, generated, evaluation } = pipeline;
       await this.prisma.storyGenerationRun.update({
         where: { id: runId },
@@ -789,6 +1277,8 @@ export class StoriesService {
                   role: 'NARRATOR',
                   content: generated.content,
                   metadata,
+                  chapterId: activeChapter?.id,
+                  sceneId: activeScene?.id,
                 },
               });
         await tx.storyGenerationRun.update({
@@ -845,6 +1335,130 @@ export class StoriesService {
     } finally {
       if (runId) await this.redis.clearCancellation(runId);
       await this.redis.releaseLock(lockKey, lockToken);
+    }
+  }
+
+  private async repairStoryIfNeeded(input: {
+    ownerId: string;
+    runId: string;
+    story: Awaited<ReturnType<StoriesService['get']>>;
+    runtime: RuntimeConfig;
+    context: ReturnType<StoriesService['buildContext']>;
+    instruction: string;
+    pipeline: StoryPipeline;
+    emit: (event: StoryStreamEvent) => void;
+  }) {
+    const evaluation = input.pipeline.evaluation;
+    const shouldRepair =
+      evaluation.overall > 0 &&
+      (evaluation.overall < 85 ||
+        evaluation.personaConsistency < 90 ||
+        evaluation.plotLogic < 85 ||
+        evaluation.continuity < 85 ||
+        evaluation.violations.length > 0);
+    if (!shouldRepair) return input.pipeline;
+
+    try {
+      const repairInput = {
+        characterManifests: input.story.participants.map(
+          (participant) => participant.characterVersion.manifest,
+        ),
+        premise: this.storyTextOnly(input.story.premise),
+        recentStory: input.context.recentStory,
+        instruction: input.instruction,
+        response: input.pipeline.generated.content,
+        evaluation,
+      };
+      const repaired = await this.provider.complete(
+        input.runtime,
+        storyRepairSkill.buildMessages(repairInput),
+        { maxTokens: 2600, temperature: 0.2 },
+      );
+      const content = storyRepairSkill.parse!(repaired.content).trim();
+      if (!content) return input.pipeline;
+      await this.usage(
+        input.ownerId,
+        input.runtime.id,
+        'GENERATION',
+        repaired,
+        true,
+      );
+      await this.recordStoryStep({
+        runId: input.runId,
+        stepIndex: 90,
+        kind: 'REPAIR',
+        skillId: storyRepairSkill.id,
+        skillVersion: storyRepairSkill.version,
+        input: repairInput,
+        output: { content },
+        result: repaired,
+      });
+
+      const confirmInput = {
+        characterManifest: input.story.participants.map(
+          (participant) => participant.characterVersion.manifest,
+        ),
+        premise: this.storyTextOnly(input.story.premise),
+        recentStory: input.context.recentStory,
+        instruction: input.instruction,
+        response: content,
+      };
+      const confirmed = await this.provider.complete(
+        input.runtime,
+        storyEvaluationSkill.buildMessages(confirmInput),
+        { maxTokens: 700, temperature: 0 },
+      );
+      const confirmedEvaluation = storyEvaluationSkill.parse!(
+        confirmed.content,
+      );
+      await this.usage(
+        input.ownerId,
+        input.runtime.id,
+        'EVALUATION',
+        confirmed,
+        true,
+      );
+      await this.recordStoryStep({
+        runId: input.runId,
+        stepIndex: 91,
+        kind: 'EVALUATION',
+        skillId: storyEvaluationSkill.id,
+        skillVersion: storyEvaluationSkill.version,
+        input: confirmInput,
+        output: { ...confirmedEvaluation, confirmationAfterRepair: true },
+        result: confirmed,
+      });
+      input.emit({ type: 'repair', data: { content, repaired: true } });
+      return {
+        ...input.pipeline,
+        generated: { ...repaired, content },
+        evaluation: confirmedEvaluation,
+        inputTokens:
+          input.pipeline.inputTokens +
+          repaired.inputTokens +
+          confirmed.inputTokens,
+        outputTokens:
+          input.pipeline.outputTokens +
+          repaired.outputTokens +
+          confirmed.outputTokens,
+      };
+    } catch (error) {
+      await this.prisma.storyAgentStep.create({
+        data: {
+          runId: input.runId,
+          stepIndex: 90,
+          kind: 'REPAIR',
+          skillId: storyRepairSkill.id,
+          skillVersion: storyRepairSkill.version,
+          status: 'FAILED',
+          inputSnapshot: this.json({ evaluation }),
+          outputSnapshot: this.json({ keptOriginal: true }),
+          errorCode: this.errorCode(error),
+          latencyMs: 0,
+          completedAt: new Date(),
+        },
+      });
+      return input.pipeline;
     }
   }
 
@@ -1495,7 +2109,18 @@ export class StoriesService {
       loreEntryIds.push(entry.id);
     }
 
-    let factbook = '';
+    const activeScene = story.scenes.find((scene) => scene.status === 'ACTIVE');
+    const activeThreads = story.plotThreads.filter(
+      (thread) => thread.status === 'OPEN' || thread.status === 'PAUSED',
+    );
+    let factbook = activeScene
+      ? `[CURRENT_SCENE] ${activeScene.title}；地点：${activeScene.location ?? '未指定'}；时间：${activeScene.timeLabel ?? '未指定'}；状态：${JSON.stringify(activeScene.state)}`
+      : '';
+    for (const thread of activeThreads) {
+      const block = `[PLOT_${thread.status}] ${thread.title}：${thread.description}`;
+      if (factbook.length + block.length > 8000) break;
+      factbook += `${factbook ? '\n' : ''}${block}`;
+    }
     const factIds: string[] = [];
     for (const fact of story.facts) {
       const block = `[${fact.scope}] ${fact.subject} ${fact.predicate}：${fact.content}`;
@@ -1537,6 +2162,8 @@ export class StoriesService {
         priorityLayers: [
           'WORLD_BOOK',
           'CHARACTER_MANIFEST',
+          'CURRENT_SCENE',
+          'PLOT_THREADS',
           'STORY_FACTS',
           'STORY_PREMISE',
           'STORY_SUMMARY',
@@ -1546,6 +2173,8 @@ export class StoriesService {
         summaryTurnCount: story.summaryTurnCount,
         loreEntryIds,
         factIds,
+        activeSceneId: activeScene?.id,
+        activePlotThreadIds: activeThreads.map((thread) => thread.id),
         recentTurnIds: selected.map((turn) => turn.id),
         budget,
         usedCharacters: used,
@@ -1657,7 +2286,9 @@ export class StoriesService {
   }
 
   private async owned(ownerId: string, id: string) {
-    const story = await this.prisma.story.findFirst({ where: { id, ownerId } });
+    const story = await this.prisma.story.findFirst({
+      where: { id, ownerId, kind: 'STORY' },
+    });
     if (!story) throw this.notFound();
     return story;
   }
@@ -1676,6 +2307,59 @@ export class StoriesService {
     });
     if (!entry) throw this.notFound('世界书条目不存在。');
     return entry;
+  }
+
+  private async ownedChapter(
+    ownerId: string,
+    storyId: string,
+    chapterId: string,
+  ) {
+    const chapter = await this.prisma.storyChapter.findFirst({
+      where: {
+        id: chapterId,
+        storyId,
+        story: { ownerId, kind: 'STORY' },
+      },
+    });
+    if (!chapter) throw this.notFound('章节不存在。');
+    return chapter;
+  }
+
+  private async ownedScene(ownerId: string, storyId: string, sceneId: string) {
+    const scene = await this.prisma.storyScene.findFirst({
+      where: {
+        id: sceneId,
+        storyId,
+        story: { ownerId, kind: 'STORY' },
+      },
+    });
+    if (!scene) throw this.notFound('场景不存在。');
+    return scene;
+  }
+
+  private async ownedPlotThread(
+    ownerId: string,
+    storyId: string,
+    threadId: string,
+  ) {
+    const thread = await this.prisma.storyPlotThread.findFirst({
+      where: {
+        id: threadId,
+        storyId,
+        story: { ownerId, kind: 'STORY' },
+      },
+    });
+    if (!thread) throw this.notFound('剧情线不存在。');
+    return thread;
+  }
+
+  private async assertParticipantIds(storyId: string, ids: string[]) {
+    if (!ids.length) return;
+    const unique = [...new Set(ids)];
+    const count = await this.prisma.storyParticipant.count({
+      where: { storyId, id: { in: unique } },
+    });
+    if (count !== unique.length) throw this.notFound('场景包含无效角色。');
   }
 
   private notFound(message = '故事不存在。') {

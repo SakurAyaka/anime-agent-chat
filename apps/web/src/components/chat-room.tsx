@@ -92,6 +92,15 @@ export function ChatRoom({ id }: { id: string }) {
               ),
             );
           }
+          if (type === "repair") {
+            const repaired = (data as { content: string }).content;
+            setNotice("Repair Agent 已修复一致性问题，正在复核…");
+            setMessages((items) =>
+              items.map((item) =>
+                item.id === assistantId ? { ...item, content: repaired } : item,
+              ),
+            );
+          }
           if (type === "evaluation") {
             setNotice("一致性评估 Skill 已完成。");
             setEvaluation(data as Record<string, unknown>);

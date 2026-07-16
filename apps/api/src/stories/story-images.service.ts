@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { storyImageCreateSchema } from '@anime-agent/api-contracts';
 import { randomUUID } from 'node:crypto';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { parseInput } from '../common/zod';
 import { DomainError } from '../common/domain-error';
@@ -29,7 +30,8 @@ type SourceProfile = {
 type RuntimeConfig = ProviderConfig & { id: string };
 
 @Injectable()
-export class StoryImagesService {
+export class StoryImagesService implements OnModuleInit {
+  private readonly processing = new Set<string>();
   constructor(
     private readonly prisma: PrismaService,
     private readonly configs: ModelConfigService,
@@ -40,10 +42,116 @@ export class StoryImagesService {
     private readonly storage: StoryImageStorageService,
   ) {}
 
+  onModuleInit() {
+    setTimeout(() => void this.recoverPendingTasks(), 1000);
+  }
+
   async create(ownerId: string, storyId: string, input: unknown) {
     const data = parseInput(storyImageCreateSchema, input);
+    const turn = await this.prisma.storyTurn.findFirst({
+      where: {
+        id: data.turnId,
+        storyId,
+        story: { ownerId, kind: 'STORY' },
+      },
+      select: { id: true, content: true },
+    });
+    if (!turn) throw this.notFound('故事段落不存在。');
+    if (!turn.content.includes(data.excerpt))
+      throw new DomainError(
+        'INVALID_STORY_EXCERPT',
+        '生图片段必须来自所选故事段落。',
+        400,
+      );
+    await this.configs.runtime(ownerId, data.modelConfigId, 'IMAGE');
+    const task = await this.prisma.imageTask.create({
+      data: {
+        ownerId,
+        storyId,
+        turnId: data.turnId,
+        modelConfigId: data.modelConfigId,
+        input: this.json(data),
+      },
+    });
+    this.schedule(task.id);
+    return task;
+  }
+
+  listTasks(ownerId: string, storyId: string) {
+    return this.prisma.imageTask.findMany({
+      where: { ownerId, storyId },
+      include: { resultImage: true },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+  }
+
+  async getTask(ownerId: string, storyId: string, taskId: string) {
+    const task = await this.prisma.imageTask.findFirst({
+      where: { id: taskId, ownerId, storyId },
+      include: { resultImage: true },
+    });
+    if (!task) throw this.notFound('图片任务不存在。');
+    return task;
+  }
+
+  async cancelTask(ownerId: string, storyId: string, taskId: string) {
+    const task = await this.getTask(ownerId, storyId, taskId);
+    if (
+      task.status === 'SUCCEEDED' ||
+      task.status === 'FAILED' ||
+      task.status === 'CANCELLED'
+    )
+      return task;
+    return this.prisma.imageTask.update({
+      where: { id: taskId },
+      data: {
+        cancelRequestedAt: new Date(),
+        ...(task.status === 'PENDING'
+          ? { status: 'CANCELLED' as const, completedAt: new Date() }
+          : {}),
+      },
+    });
+  }
+
+  async retryTask(ownerId: string, storyId: string, taskId: string) {
+    const task = await this.getTask(ownerId, storyId, taskId);
+    if (task.status !== 'FAILED')
+      throw new DomainError(
+        'IMAGE_TASK_NOT_RETRYABLE',
+        '只有失败的图片任务可以重试。',
+        409,
+      );
+    if (task.attempt >= task.maxAttempts)
+      throw new DomainError(
+        'IMAGE_TASK_RETRY_LIMIT',
+        '图片任务已达到最大重试次数。',
+        409,
+      );
+    const updated = await this.prisma.imageTask.update({
+      where: { id: taskId },
+      data: {
+        status: 'PENDING',
+        progress: 0,
+        errorCode: null,
+        errorMessage: null,
+        cancelRequestedAt: null,
+        startedAt: null,
+        completedAt: null,
+      },
+    });
+    this.schedule(taskId);
+    return updated;
+  }
+
+  private async generateImage(
+    ownerId: string,
+    storyId: string,
+    input: unknown,
+  ) {
+    const data = parseInput(storyImageCreateSchema, input);
     const story = await this.prisma.story.findFirst({
-      where: { id: storyId, ownerId },
+      where: { id: storyId, ownerId, kind: 'STORY' },
       include: {
         character: true,
         characterVersion: true,
@@ -410,6 +518,104 @@ export class StoryImagesService {
       throw error;
     }
   }
+
+  private schedule(taskId: string) {
+    if (this.processing.has(taskId)) return;
+    setTimeout(() => void this.processTask(taskId), 0);
+  }
+
+  private async recoverPendingTasks() {
+    await this.prisma.imageTask.updateMany({
+      where: { status: 'RUNNING' },
+      data: {
+        status: 'PENDING',
+        progress: 0,
+        errorCode: 'TASK_RECOVERED',
+        errorMessage: '服务重启后任务已重新排队。',
+        startedAt: null,
+      },
+    });
+    const pending = await this.prisma.imageTask.findMany({
+      where: { status: 'PENDING' },
+      select: { id: true },
+      take: 100,
+    });
+    pending.forEach((task) => this.schedule(task.id));
+  }
+
+  private async processTask(taskId: string) {
+    if (this.processing.has(taskId)) return;
+    this.processing.add(taskId);
+    try {
+      const task = await this.prisma.imageTask.findUnique({
+        where: { id: taskId },
+      });
+      if (!task || task.status !== 'PENDING') return;
+      await this.prisma.imageTask.update({
+        where: { id: taskId },
+        data: {
+          status: 'RUNNING',
+          progress: 10,
+          attempt: { increment: 1 },
+          startedAt: new Date(),
+          errorCode: null,
+          errorMessage: null,
+        },
+      });
+      const image = await this.generateImage(
+        task.ownerId,
+        task.storyId,
+        task.input,
+      );
+      const latest = await this.prisma.imageTask.findUnique({
+        where: { id: taskId },
+      });
+      if (latest?.cancelRequestedAt) {
+        await this.prisma.storyImage.deleteMany({ where: { id: image.id } });
+        await this.storage.remove(image.fileName);
+        await this.prisma.imageTask.update({
+          where: { id: taskId },
+          data: {
+            status: 'CANCELLED',
+            progress: 0,
+            completedAt: new Date(),
+          },
+        });
+        return;
+      }
+      await this.prisma.imageTask.update({
+        where: { id: taskId },
+        data: {
+          status: 'SUCCEEDED',
+          progress: 100,
+          resultImageId: image.id,
+          completedAt: new Date(),
+        },
+      });
+    } catch (error) {
+      const task = await this.prisma.imageTask.findUnique({
+        where: { id: taskId },
+      });
+      if (task) {
+        await this.prisma.imageTask.update({
+          where: { id: taskId },
+          data: {
+            status: task.cancelRequestedAt ? 'CANCELLED' : 'FAILED',
+            progress: 0,
+            errorCode: this.errorCode(error),
+            errorMessage:
+              error instanceof Error
+                ? error.message.slice(0, 1000)
+                : '图片生成失败。',
+            completedAt: new Date(),
+          },
+        });
+      }
+    } finally {
+      this.processing.delete(taskId);
+    }
+  }
+
   private characterAliases(
     name: string,
     sourceProfile: unknown,
@@ -589,6 +795,19 @@ export class StoryImagesService {
       : fallback;
   }
 
+  private errorCode(error: unknown) {
+    if (error instanceof DomainError) {
+      const response = error.getResponse();
+      if (typeof response === 'object' && response && 'code' in response)
+        return String(response.code);
+    }
+    return error instanceof Error ? error.name : 'IMAGE_GENERATION_FAILED';
+  }
+
+  private json(value: unknown): Prisma.InputJsonValue {
+    return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+  }
+
   private recordTextUsage(
     ownerId: string,
     modelConfigId: string,
@@ -628,6 +847,9 @@ export class StoryImagesService {
           OR: markers.map((marker) => ({ content: { contains: marker } })),
         },
       }),
+      this.prisma.imageTask.deleteMany({
+        where: { ownerId, storyId, resultImageId: image.id },
+      }),
       this.prisma.storyImage.delete({ where: { id: image.id } }),
     ]);
     await this.storage.remove(image.fileName);
@@ -635,7 +857,12 @@ export class StoryImagesService {
 
   private async owned(ownerId: string, storyId: string, imageId: string) {
     const image = await this.prisma.storyImage.findFirst({
-      where: { id: imageId, storyId, ownerId },
+      where: {
+        id: imageId,
+        storyId,
+        ownerId,
+        story: { kind: 'STORY' },
+      },
     });
     if (!image) throw this.notFound('故事图片不存在。');
     return image;

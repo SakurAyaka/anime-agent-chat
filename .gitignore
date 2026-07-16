@@ -39,3 +39,6 @@ backups/
 data/
 apps/api/data/
 *.tsbuildinfo
+
+# Local reports, documents, and render outputs are not published.
+artifacts/

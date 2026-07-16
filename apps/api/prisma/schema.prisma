@@ -109,6 +109,44 @@ enum StoryStatus {
   ARCHIVED
 }
 
+enum StoryKind {
+  STORY
+  GROUP_CHAT
+}
+
+enum SpeakerPolicy {
+  USER_SELECTED
+  ROUTER_SELECTED
+  ROUND_ROBIN
+}
+
+enum StoryChapterStatus {
+  ACTIVE
+  COMPLETED
+  ARCHIVED
+}
+
+enum StorySceneStatus {
+  ACTIVE
+  COMPLETED
+  ARCHIVED
+}
+
+enum StoryPlotThreadStatus {
+  OPEN
+  PAUSED
+  RESOLVED
+  ABANDONED
+}
+
+enum ImageTaskStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
 enum StoryTurnRole {
   USER
   NARRATOR
@@ -134,6 +172,7 @@ enum StoryAgentStepKind {
   CONTINUITY
   NARRATOR
   EVALUATION
+  REPAIR
   MEMORY
 }
 
@@ -179,6 +218,7 @@ model User {
   stories             Story[]
   storyGenerationRuns StoryGenerationRun[]
   storyImages         StoryImage[]
+  imageTasks          ImageTask[]
   storyParticipants   StoryParticipant[]
   storyFacts          StoryFact[]
 }
@@ -232,6 +272,7 @@ model ModelConfig {
   stories             Story[]
   storyGenerationRuns StoryGenerationRun[]
   storyImages         StoryImage[]
+  imageTasks          ImageTask[]
 
   storyParticipants StoryParticipant[]
 
@@ -411,6 +452,12 @@ model Story {
   summary            String?              @db.Text
   summaryTurnCount   Int                  @default(0)
   status             StoryStatus          @default(ACTIVE)
+  kind               StoryKind            @default(STORY)
+  speakerPolicy      SpeakerPolicy        @default(ROUTER_SELECTED)
+  roundRobinCursor   Int                  @default(0)
+  parentStoryId      String?
+  branchPointTurnId  String?
+  branchLabel        String?
   createdAt          DateTime             @default(now())
   updatedAt          DateTime             @updatedAt
   owner              User                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
@@ -421,6 +468,14 @@ model Story {
   loreEntries        StoryLoreEntry[]
   generationRuns     StoryGenerationRun[]
   images             StoryImage[]
+  imageTasks         ImageTask[]
+  chapters           StoryChapter[]
+  scenes             StoryScene[]
+  plotThreads        StoryPlotThread[]
+  snapshots          StoryStateSnapshot[]
+  parentStory        Story?               @relation("StoryBranches", fields: [parentStoryId], references: [id], onDelete: SetNull)
+  branches           Story[]              @relation("StoryBranches")
+  branchPointTurn    StoryTurn?           @relation("StoryBranchPoint", fields: [branchPointTurnId], references: [id], onDelete: SetNull)
 
   participants  StoryParticipant[]
   facts         StoryFact[]
@@ -429,7 +484,9 @@ model Story {
   appearances   StoryCharacterAppearance[]
 
   @@index([ownerId, status, updatedAt])
+  @@index([ownerId, kind, status, updatedAt])
   @@index([characterId, updatedAt])
+  @@index([parentStoryId, createdAt])
 }
 
 model StoryTurn {
@@ -438,6 +495,8 @@ model StoryTurn {
   role      StoryTurnRole
   content   String        @db.Text
   metadata  Json          @default("{}")
+  chapterId String?
+  sceneId   String?
   createdAt DateTime      @default(now())
   updatedAt DateTime      @updatedAt
   story     Story         @relation(fields: [storyId], references: [id], onDelete: Cascade)
@@ -449,8 +508,87 @@ model StoryTurn {
   learnedKnowledge     StoryParticipantKnowledge[] @relation("KnowledgeLearnedTurn")
   relationshipSources  StoryRelationship[]         @relation("RelationshipSourceTurn")
   sourceMemories       AgentMemory[]               @relation("MemorySourceTurn")
+  chapter              StoryChapter?               @relation(fields: [chapterId], references: [id], onDelete: SetNull)
+  scene                StoryScene?                 @relation(fields: [sceneId], references: [id], onDelete: SetNull)
+  branchesStarted      Story[]                     @relation("StoryBranchPoint")
+  snapshotSources      StoryStateSnapshot[]
+  imageTasks           ImageTask[]
 
   @@index([storyId, createdAt])
+  @@index([chapterId, createdAt])
+  @@index([sceneId, createdAt])
+}
+
+model StoryChapter {
+  id        String             @id @default(cuid())
+  storyId   String
+  title     String
+  summary   String?            @db.Text
+  order     Int
+  status    StoryChapterStatus @default(ACTIVE)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+  story     Story              @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  scenes    StoryScene[]
+  turns     StoryTurn[]
+
+  @@unique([storyId, order])
+  @@index([storyId, status, order])
+}
+
+model StoryScene {
+  id           String            @id @default(cuid())
+  storyId      String
+  chapterId    String?
+  title        String
+  location     String?
+  timeLabel    String?
+  participants String[]          @default([])
+  state        Json              @default("{}")
+  order        Int
+  status       StorySceneStatus  @default(ACTIVE)
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+  story        Story             @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  chapter      StoryChapter?     @relation(fields: [chapterId], references: [id], onDelete: SetNull)
+  turns        StoryTurn[]
+  plotThreads  StoryPlotThread[]
+
+  @@unique([storyId, order])
+  @@index([storyId, status, order])
+  @@index([chapterId, order])
+}
+
+model StoryPlotThread {
+  id          String                @id @default(cuid())
+  storyId     String
+  sceneId     String?
+  title       String
+  description String                @db.Text
+  status      StoryPlotThreadStatus @default(OPEN)
+  priority    Int                   @default(0)
+  resolution  String?               @db.Text
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+  story       Story                 @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  scene       StoryScene?           @relation(fields: [sceneId], references: [id], onDelete: SetNull)
+
+  @@index([storyId, status, priority])
+  @@index([sceneId, status])
+}
+
+model StoryStateSnapshot {
+  id           String     @id @default(cuid())
+  storyId      String
+  sourceTurnId String?
+  name         String
+  state        Json
+  createdAt    DateTime   @default(now())
+  story        Story      @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  sourceTurn   StoryTurn? @relation(fields: [sourceTurnId], references: [id], onDelete: SetNull)
+
+  @@index([storyId, createdAt])
+  @@index([sourceTurnId])
 }
 
 model StoryLoreEntry {
@@ -695,9 +833,39 @@ model StoryImage {
   turn               StoryTurn?                 @relation(fields: [turnId], references: [id], onDelete: SetNull)
   modelConfig        ModelConfig                @relation(fields: [modelConfigId], references: [id], onDelete: Restrict)
   appearanceAnchors  StoryCharacterAppearance[] @relation("AppearanceAnchorImage")
+  taskResult         ImageTask?                 @relation("ImageTaskResult")
 
   @@index([ownerId, createdAt])
   @@index([storyId, createdAt])
+}
+
+model ImageTask {
+  id                String          @id @default(cuid())
+  ownerId           String
+  storyId           String
+  turnId            String?
+  modelConfigId     String
+  resultImageId     String?         @unique
+  status            ImageTaskStatus @default(PENDING)
+  input             Json
+  attempt           Int             @default(0)
+  maxAttempts       Int             @default(3)
+  progress          Int             @default(0)
+  errorCode         String?
+  errorMessage      String?
+  cancelRequestedAt DateTime?
+  startedAt         DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  owner             User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  story             Story           @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  turn              StoryTurn?      @relation(fields: [turnId], references: [id], onDelete: SetNull)
+  modelConfig       ModelConfig     @relation(fields: [modelConfigId], references: [id], onDelete: Restrict)
+  resultImage       StoryImage?     @relation("ImageTaskResult", fields: [resultImageId], references: [id], onDelete: SetNull)
+
+  @@index([ownerId, status, createdAt])
+  @@index([storyId, status, createdAt])
 }
 
 model AgentMemory {

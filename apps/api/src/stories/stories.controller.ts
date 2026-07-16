@@ -118,6 +118,117 @@ export class StoriesController {
       body,
     );
   }
+
+  @Post(':id/chapters')
+  createChapter(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.createChapter(user.id, id, body);
+  }
+
+  @Patch(':id/chapters/:chapterId')
+  updateChapter(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('chapterId') chapterId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.updateChapter(user.id, id, chapterId, body);
+  }
+
+  @Delete(':id/chapters/:chapterId')
+  async removeChapter(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('chapterId') chapterId: string,
+  ) {
+    await this.stories.removeChapter(user.id, id, chapterId);
+    return { deleted: true };
+  }
+
+  @Post(':id/scenes')
+  createScene(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.createScene(user.id, id, body);
+  }
+
+  @Patch(':id/scenes/:sceneId')
+  updateScene(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('sceneId') sceneId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.updateScene(user.id, id, sceneId, body);
+  }
+
+  @Delete(':id/scenes/:sceneId')
+  async removeScene(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('sceneId') sceneId: string,
+  ) {
+    await this.stories.removeScene(user.id, id, sceneId);
+    return { deleted: true };
+  }
+
+  @Post(':id/plot-threads')
+  createPlotThread(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.createPlotThread(user.id, id, body);
+  }
+
+  @Patch(':id/plot-threads/:threadId')
+  updatePlotThread(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('threadId') threadId: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.updatePlotThread(user.id, id, threadId, body);
+  }
+
+  @Delete(':id/plot-threads/:threadId')
+  async removePlotThread(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('threadId') threadId: string,
+  ) {
+    await this.stories.removePlotThread(user.id, id, threadId);
+    return { deleted: true };
+  }
+
+  @Post(':id/snapshots')
+  createSnapshot(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: { name?: string; sourceTurnId?: string },
+  ) {
+    return this.stories.createSnapshot(
+      user.id,
+      id,
+      body.name ?? '手动快照',
+      body.sourceTurnId,
+    );
+  }
+
+  @Post(':id/branches')
+  createBranch(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.stories.createBranch(user.id, id, body);
+  }
+
   @Patch(':id')
   update(
     @CurrentUser() user: AuthenticatedUser,
@@ -143,6 +254,41 @@ export class StoriesController {
     @Body() body: unknown,
   ) {
     return this.images.create(user.id, id, body);
+  }
+
+  @Get(':id/image-tasks')
+  listImageTasks(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+  ) {
+    return this.images.listTasks(user.id, id);
+  }
+
+  @Get(':id/image-tasks/:taskId')
+  getImageTask(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('taskId') taskId: string,
+  ) {
+    return this.images.getTask(user.id, id, taskId);
+  }
+
+  @Post(':id/image-tasks/:taskId/cancel')
+  cancelImageTask(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('taskId') taskId: string,
+  ) {
+    return this.images.cancelTask(user.id, id, taskId);
+  }
+
+  @Post(':id/image-tasks/:taskId/retry')
+  retryImageTask(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Param('taskId') taskId: string,
+  ) {
+    return this.images.retryTask(user.id, id, taskId);
   }
 
   @Get(':id/images/:imageId/content')

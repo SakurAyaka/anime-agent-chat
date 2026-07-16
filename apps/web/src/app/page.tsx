@@ -13,16 +13,6 @@ export default function Home() {
         <p className="mt-6 max-w-2xl text-lg leading-8 text-zinc-300">
           原创二次元角色单角色对话系统。当前已建立前后端、数据库、缓存与共享契约基础。
         </p>
-        <div className="mt-10 grid gap-4 md:grid-cols-3">
-          {["Next.js Web", "NestJS API", "PostgreSQL + Redis"].map((item) => (
-            <div
-              key={item}
-              className="rounded-2xl border border-white/10 bg-white/5 p-5 text-zinc-200"
-            >
-              {item}
-            </div>
-          ))}
-        </div>
         <div className="mt-8 flex gap-4">
           <Link className="button-link" href="/setup">
             首次初始化
